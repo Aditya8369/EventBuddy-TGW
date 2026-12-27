@@ -1,5 +1,89 @@
 const mongoose = require("mongoose");
 
+const announcementEmailRecipientSchema = new mongoose.Schema(
+  {
+    email: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: "",
+    },
+    name: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    status: {
+      type: String,
+      enum: ["queued", "sent", "failed"],
+      default: "queued",
+    },
+    lastError: {
+      type: String,
+      default: "",
+    },
+    sentAt: {
+      type: Date,
+      default: null,
+    },
+  },
+  { _id: false }
+);
+
+const announcementEmailDeliverySchema = new mongoose.Schema(
+  {
+    status: {
+      type: String,
+      enum: [
+        "not_requested",
+        "queued",
+        "sending",
+        "completed",
+        "partial_failure",
+        "failed",
+      ],
+      default: "not_requested",
+    },
+    concurrencyLimit: {
+      type: Number,
+      default: null,
+    },
+    totalRecipients: {
+      type: Number,
+      default: 0,
+    },
+    queuedCount: {
+      type: Number,
+      default: 0,
+    },
+    sentCount: {
+      type: Number,
+      default: 0,
+    },
+    failedCount: {
+      type: Number,
+      default: 0,
+    },
+    startedAt: {
+      type: Date,
+      default: null,
+    },
+    completedAt: {
+      type: Date,
+      default: null,
+    },
+    errorSummary: {
+      type: String,
+      default: "",
+    },
+    recipients: {
+      type: [announcementEmailRecipientSchema],
+      default: [],
+    },
+  },
+  { _id: false }
+);
+
 const announcementSchema = new mongoose.Schema(
   {
     event: {
@@ -36,6 +120,12 @@ const announcementSchema = new mongoose.Schema(
       type: String,
       enum: ["all", "registered", "shortlisted"],
       default: "registered",
+    },
+    // Delivery tracking for immediate announcement emails. Optional so existing
+    // announcements remain valid without a migration.
+    emailDelivery: {
+      type: announcementEmailDeliverySchema,
+      default: () => ({}),
     },
   },
   {
