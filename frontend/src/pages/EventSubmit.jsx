@@ -570,7 +570,7 @@ const EventSubmit = () => {
             <button
               type="button"
               onClick={() => setIsPreviewOpen(true)}
-              disabled={!event || !projectTitle.trim() || !selectedFile}
+              disabled={!projectTitle.trim() || !selectedFile}
               className="w-full sm:w-auto px-5 py-3 rounded-xl border border-white/10 hover:bg-white/5 text-xs font-bold uppercase transition-all flex items-center justify-center gap-2 disabled:opacity-40"
             >
               <Eye className="h-4 w-4" />
@@ -579,7 +579,7 @@ const EventSubmit = () => {
 
             <button
               type="submit"
-              disabled={!event || isSubmitting || !projectTitle.trim() || !selectedFile}
+              disabled={isSubmitting || !projectTitle.trim() || !selectedFile}
               className="w-full sm:w-auto btn-primary px-8 py-3 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 shadow-lg shadow-primary/20 disabled:opacity-50"
             >
               <Sparkles className="h-4 w-4" />
