@@ -29,6 +29,24 @@ function readEmailFields({ subject, htmlContent, targetAudience, customRecipient
   };
 }
 
+const DEFAULT_SCHEDULED_EMAIL_PAGE_SIZE = 10;
+const MAX_SCHEDULED_EMAIL_PAGE_SIZE = 50;
+
+function parsePaginationParam(raw, name, { defaultValue, max } = {}) {
+  if (raw === undefined || raw === "") return { value: defaultValue };
+  if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) {
+    return { error: `${name} must be a positive integer.` };
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return { error: `${name} must be at least 1.` };
+  }
+  if (max !== undefined && parsed > max) {
+    return { error: `${name} must not exceed ${max}.` };
+  }
+  return { value: parsed };
+}
+
 // @route   POST /api/email-scheduler/event/:eventId
 // @desc    Schedule a new email (Organizer only)
 router.post(
@@ -64,7 +82,7 @@ router.post(
 );
 
 // @route   GET /api/email-scheduler/event/:eventId
-// @desc    List all scheduled emails for an event (Organizer only)
+// @desc    List paginated scheduled emails for an event (Organizer only)
 router.get(
   "/event/:eventId",
   protect,
@@ -80,14 +98,40 @@ router.get(
         return next(new AppError("Not authorized to view emails for this event.", 403));
       }
 
-      const scheduledEmails = await ScheduledEmail.find({ event: event._id }).sort({
-        createdAt: -1,
+      const pageParam = parsePaginationParam(req.query.page, "Page", { defaultValue: 1 });
+      if (pageParam.error) return next(new AppError(pageParam.error, 400));
+
+      const limitParam = parsePaginationParam(req.query.limit, "Limit", {
+        defaultValue: DEFAULT_SCHEDULED_EMAIL_PAGE_SIZE,
+        max: MAX_SCHEDULED_EMAIL_PAGE_SIZE,
       });
+      if (limitParam.error) return next(new AppError(limitParam.error, 400));
+
+      const page = pageParam.value;
+      const limit = limitParam.value;
+      const skip = (page - 1) * limit;
+      const filter = { event: event._id };
+
+      const [totalCount, scheduledEmails] = await Promise.all([
+        ScheduledEmail.countDocuments(filter),
+        ScheduledEmail.find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(limit),
+      ]);
+
+      const totalPages = totalCount === 0 ? 0 : Math.ceil(totalCount / limit);
+      const hasMore = page < totalPages;
 
       res.status(200).json({
         success: true,
         count: scheduledEmails.length,
         scheduledEmails,
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasMore,
       });
     } catch (err) {
       next(err);
@@ -273,3 +317,5 @@ router.executeEmailSend = (scheduledEmail) =>
   dispatchScheduledEmail(scheduledEmail._id, { source: "manual" });
 
 module.exports = router;
+module.exports.DEFAULT_SCHEDULED_EMAIL_PAGE_SIZE = DEFAULT_SCHEDULED_EMAIL_PAGE_SIZE;
+module.exports.MAX_SCHEDULED_EMAIL_PAGE_SIZE = MAX_SCHEDULED_EMAIL_PAGE_SIZE;
