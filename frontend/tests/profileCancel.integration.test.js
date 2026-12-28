@@ -1,12 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { createServer } from "node:http";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "vite";
 
 const exec = promisify(execFile);
@@ -96,153 +95,29 @@ test("Profile edit, cancel and reopen mounted browser integration", { timeout: 1
     const outputs = Array.isArray(bundle) ? bundle : [bundle];
     const chunks = outputs.flatMap(output => output.output).filter(item => item.type === "chunk");
     assert.equal(chunks.length, 1, "expected a self-contained browser test bundle");
-    const bundleCode = chunks[0].code;
-    const htmlContent = `<!doctype html><html><body>
-      <script>
-        globalThis.reportProfileCancelError = (message) => fetch("/__error", {
-          method: "POST",
-          headers: { "Content-Type": "text/plain" },
-          body: String(message || "unknown error"),
-        });
-        globalThis.reportProfileCancelResults = (results) => fetch("/__results", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(results),
-        });
-        window.addEventListener("error", event => {
-          globalThis.reportProfileCancelError(event.message + " " + (event.error?.stack || ""));
-        });
-        window.addEventListener("unhandledrejection", event => {
-          globalThis.reportProfileCancelError(event.reason?.stack || event.reason || "unhandled rejection");
-        });
-      </script>
-      <script src="/bundle.js"></script></body></html>`;
-
-    let resolveRun;
-    let rejectRun;
-    const runPromise = new Promise((resolve, reject) => {
-      resolveRun = resolve;
-      rejectRun = reject;
-    });
-
-    const readRequestBody = (req) => new Promise((resolve, reject) => {
-      const parts = [];
-      req.on("data", (chunk) => parts.push(chunk));
-      req.on("end", () => resolve(Buffer.concat(parts).toString("utf8")));
-      req.on("error", reject);
-    });
-
-    const server = createServer(async (req, res) => {
-      try {
-        if (req.url === "/" && req.method === "GET") {
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(htmlContent);
-          return;
-        }
-        if (req.url === "/bundle.js" && req.method === "GET") {
-          res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
-          res.end(bundleCode);
-          return;
-        }
-        if (req.url === "/__results" && req.method === "POST") {
-          const body = await readRequestBody(req);
-          res.writeHead(204);
-          res.end();
-          resolveRun(JSON.parse(body));
-          return;
-        }
-        if (req.url === "/__error" && req.method === "POST") {
-          const body = await readRequestBody(req);
-          res.writeHead(204);
-          res.end();
-          rejectRun(new Error("browser integration script failed: " + body));
-          return;
-        }
-        res.writeHead(404);
-        res.end();
-      } catch (err) {
-        if (!res.headersSent) res.writeHead(500);
-        if (!res.writableEnded) res.end();
-        rejectRun(err);
-      }
-    });
-
-    server.on("error", rejectRun);
-
-    let child;
-    let timeout;
-    let results;
-    try {
-      await new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", () => {
-          server.off("error", reject);
-          resolve();
-        });
-      });
-      const address = server.address();
-      const baseUrl = `http://127.0.0.1:${address.port}/`;
-
-      // Drive headless Chrome against a real wall-clock HTTP origin rather than
-      // --virtual-time-budget, because FileReader completes via real browser IPC
-      // while virtual timers can advance 4000ms in milliseconds under CI load.
-      child = spawn(browser, [
-        "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
-        "--no-first-run", "--no-default-browser-check",
-        "--user-data-dir=" + join(directory, "profile"),
-        baseUrl,
-      ], { stdio: ["ignore", "ignore", "pipe"] });
-
-      let stderr = "";
-      child.stderr.on("data", (chunk) => {
-        stderr = (stderr + chunk.toString("utf8")).slice(-4000);
-      });
-      child.once("error", rejectRun);
-      child.once("close", (code, signal) => {
-        rejectRun(new Error(
-          `browser exited unexpectedly (code=${code}, signal=${signal}): ${stderr.slice(-2000)}`
-        ));
-      });
-
-      timeout = setTimeout(() => {
-        rejectRun(new Error("timed out waiting for profileCancel browser integration results"));
-      }, 60000);
-
-      results = await runPromise;
-    } finally {
-      clearTimeout(timeout);
-      if (child?.pid && child.exitCode === null && child.signalCode === null) {
-        const closed = new Promise((resolve) => child.once("close", resolve));
-        let killTimer;
-        child.kill();
-        await Promise.race([
-          closed,
-          new Promise((resolve) => { killTimer = setTimeout(resolve, 2000); }),
-        ]);
-        clearTimeout(killTimer);
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGKILL");
-          child.stderr?.destroy();
-          let sigkillTimer;
-          await Promise.race([
-            closed,
-            new Promise((resolve) => { sigkillTimer = setTimeout(resolve, 2000); }),
-          ]);
-          clearTimeout(sigkillTimer);
-        }
-      }
-      child?.stderr?.destroy();
-      if (server.listening) {
-        server.closeAllConnections?.();
-        await new Promise((resolve) => server.close(resolve));
-      }
-    }
-
+    const html = join(directory, "index.html");
+    await writeFile(join(directory, "bundle.js"), chunks[0].code);
+    await writeFile(html, `<!doctype html><html><body>
+      <pre id="profile-cancel-test-error"></pre>
+      <script>window.addEventListener("error", event => {
+        document.getElementById("profile-cancel-test-error").textContent = encodeURIComponent(event.message + " " + (event.error?.stack || ""));
+      });</script>
+      <script src="bundle.js"></script></body></html>`);
+    const { stdout, stderr } = await exec(browser, [
+      "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+      "--no-first-run", "--no-default-browser-check",
+      "--user-data-dir=" + join(directory, "profile"),
+      "--virtual-time-budget=10000", "--dump-dom", pathToFileURL(html).href,
+    ], { timeout: 60000, maxBuffer: 16 * 1024 * 1024 });
+    const match = stdout.match(/<pre id="profile-cancel-test-results">([^<]+)<\/pre>/);
+    const error = stdout.match(/<pre id="profile-cancel-test-error">([^<]*)<\/pre>/);
+    assert.ok(match, "browser did not complete integration scenarios: " + (error?.[1] ? decodeURIComponent(error[1]) : stderr.slice(-2000)));
+    const results = JSON.parse(decodeURIComponent(match[1]));
     assert.equal(results.length, 3, "all integration scenarios must execute");
     for (const result of results) {
       await t.test(result.name, () => assert.equal(result.passed, true, result.error));
     }
   } finally {
-    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await rm(directory, { recursive: true, force: true });
   }
 });

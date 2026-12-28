@@ -186,19 +186,22 @@ The current override route applies the role middleware but does not perform the 
 
 ## 8. Screening failures and recovery
 
-If file retrieval, text extraction, the AI request, or result parsing fails, the queue logs the error and attempts to set the submission back to `status: "submitted"`. It writes an `aiFeedback` message beginning with `AI Screening Failed:` followed by the error message.
+If file retrieval, text extraction, rubric/event database lookup, the AI request, or result parsing fails, the queue logs the error and compares the attempt count against `maxAttempts` (default `3`, configurable via `AI_SCREENING_MAX_ATTEMPTS`):
 
-The AI client explicitly handles common provider failures such as exhausted credits (HTTP 402), rate limits (HTTP 429), and request timeouts. Other errors can also reach the queue's failure handler. A failed item is no longer `screening_pending`, so the queue's pending-item scan will not automatically retry it.
+- **Retryable attempts (`attempts < maxAttempts`):** The queue returns the submission to `status: "screening_pending"` (`screeningStatus: "queued"`), records `screeningRetryAt` using exponential backoff (`retryBaseDelayMs * 2 ** (attempts - 1)`, default base `30` seconds via `AI_SCREENING_RETRY_BASE_DELAY_MS`), and writes an `aiFeedback` message noting the failed attempt and scheduled retry.
+- **Terminal failure (`attempts >= maxAttempts`):** The queue sets the submission back to `status: "submitted"` (`screeningStatus: "failed"`), clears `screeningRetryAt`, and writes an `aiFeedback` message beginning with `AI Screening Failed after <attempts> attempts:` followed by the error message. Once a submission reaches terminal failure, it is no longer `screening_pending`, so the queue's pending-item scan will not automatically retry it again without manual re-queueing.
 
-**Recovery steps:**
+The AI client explicitly handles common provider failures such as exhausted credits (HTTP 402), rate limits (HTTP 429), and request timeouts. Other errors (including unexpected database lookup failures while resolving round or event rubrics) can also reach the queue's failure handler.
+
+**Recovery steps for terminal failures:**
 
 1. Open the event submissions list and locate the affected submission.
-2. Check that `status` is `submitted` and that `aiFeedback` contains the screening failure message.
-3. Resolve the underlying issue where possible (for example, verify the stored deliverable is accessible or ask the service operator to check AI provider availability/credits).
+2. Check that `status` is `submitted` (`screeningStatus: "failed"`) and that `aiFeedback` contains the screening failure message.
+3. Resolve the underlying issue where possible (for example, verify the stored deliverable is accessible, check database connectivity, or ask the service operator to check AI provider availability/credits).
 4. An event organizer/admin can queue that submission again using `POST /api/submissions/:id/re-screen` (or `/screen`), or queue the event using `POST /api/submissions/event/:eventId/batch-screen`.
 5. Re-fetch the submission and confirm that it returns to `screened` with updated AI result fields.
 
-The guide does not promise automatic retry, a retry schedule, or guaranteed recovery. If the backend cannot save the failure state, inspect the server logs and database record with an administrator.
+Guaranteed recovery is not promised after retries are exhausted. If the backend cannot save the failure state, inspect the server logs and database record with an administrator.
 
 ## 9. Round-based scoring and progression
 
