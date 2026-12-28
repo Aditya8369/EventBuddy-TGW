@@ -55,6 +55,28 @@ function overlapScore(myProfile, candidate) {
   return score;
 }
 
+const AI_MATCH_SYSTEM_PROMPT = `You are an expert hackathon team matchmaker. Given a participant's profile and a list of potential teammates, rank the best matches based on skill complementarity (the user's "lookingFor" should overlap with the candidate's "skills" and vice versa), compatible experience levels, shared track preferences, and overall team synergy.
+
+Return a raw JSON object (no markdown, no code blocks) matching this exact format:
+{
+  "rankedMatches": [
+    {
+      "id": "<team request ID>",
+      "compatibilityScore": <number 1-100>,
+      "reason": "<1-2 sentence explanation of why this is a good match>"
+    }
+  ],
+  "overallAdvice": "<1-2 sentence general advice for the participant>"
+}`;
+
+function buildAiMatchUserPrompt(myProfile, candidates) {
+  return `My Profile:\n${JSON.stringify(myProfile, null, 2)}\n\nAvailable Candidates:\n${JSON.stringify(candidates, null, 2)}`;
+}
+
+function measureAiMatchPrompt(myProfile, candidates, systemPrompt = AI_MATCH_SYSTEM_PROMPT) {
+  return systemPrompt.length + buildAiMatchUserPrompt(myProfile, candidates).length;
+}
+
 function selectAiMatchCandidates(myProfile, seekers, budget = getAiMatchBudget()) {
   const ranked = [...seekers].sort((left, right) => {
     const scoreDiff = overlapScore(myProfile, right) - overlapScore(myProfile, left);
@@ -63,16 +85,24 @@ function selectAiMatchCandidates(myProfile, seekers, budget = getAiMatchBudget()
   });
 
   const selected = [];
-  let usedChars = JSON.stringify(myProfile).length;
+  const baseSize = measureAiMatchPrompt(myProfile, []);
+  if (baseSize > budget.promptCharBudget) {
+    return {
+      candidates: [],
+      bounded: seekers.length > 0,
+      evaluatedCount: 0,
+      eligibleCount: seekers.length,
+      promptChars: baseSize,
+    };
+  }
 
   for (const candidate of ranked) {
     if (selected.length >= budget.maxCandidates) break;
-    const candidateChars = JSON.stringify(candidate).length;
-    if (selected.length > 0 && usedChars + candidateChars > budget.promptCharBudget) {
-      break;
+    const next = [...selected, candidate];
+    if (measureAiMatchPrompt(myProfile, next) > budget.promptCharBudget) {
+      continue;
     }
     selected.push(candidate);
-    usedChars += candidateChars;
   }
 
   return {
@@ -80,6 +110,7 @@ function selectAiMatchCandidates(myProfile, seekers, budget = getAiMatchBudget()
     bounded: selected.length < seekers.length,
     evaluatedCount: selected.length,
     eligibleCount: seekers.length,
+    promptChars: measureAiMatchPrompt(myProfile, selected),
   };
 }
 
@@ -98,7 +129,10 @@ function isProviderContextLimitError(error) {
 module.exports = {
   DEFAULT_MAX_CANDIDATES,
   DEFAULT_PROMPT_CHAR_BUDGET,
+  AI_MATCH_SYSTEM_PROMPT,
   getAiMatchBudget,
+  buildAiMatchUserPrompt,
+  measureAiMatchPrompt,
   selectAiMatchCandidates,
   isProviderContextLimitError,
 };

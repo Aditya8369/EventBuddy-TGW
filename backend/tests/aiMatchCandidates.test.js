@@ -4,6 +4,7 @@ const { test, describe } = require("node:test");
 const assert = require("node:assert/strict");
 const {
   getAiMatchBudget,
+  measureAiMatchPrompt,
   selectAiMatchCandidates,
   isProviderContextLimitError,
 } = require("../utils/aiMatchCandidates");
@@ -71,12 +72,38 @@ describe("AI teammate candidate bounding", () => {
       candidate("b", ["Node.js"], ["React"]),
       candidate("c", ["Node.js"], ["React"]),
     ];
-    const oneSize = JSON.stringify(seekers[0]).length;
+    const oneCandidateBudget = measureAiMatchPrompt(myProfile, [seekers[0]]);
     const result = selectAiMatchCandidates(myProfile, seekers, {
       maxCandidates: 10,
-      promptCharBudget: JSON.stringify(myProfile).length + oneSize + 5,
+      promptCharBudget: oneCandidateBudget,
     });
     assert.equal(result.candidates.length, 1);
+    assert.equal(result.bounded, true);
+    assert.ok(result.promptChars <= oneCandidateBudget);
+  });
+
+  test("does not select an oversized first candidate", () => {
+    const huge = candidate("huge", ["Node.js"], ["React"]);
+    huge.bio = "x".repeat(500);
+    const small = candidate("small", ["Node.js"], ["React"]);
+    const budget = measureAiMatchPrompt(myProfile, [small]);
+    const result = selectAiMatchCandidates(myProfile, [huge, small], {
+      maxCandidates: 10,
+      promptCharBudget: budget,
+    });
+    assert.deepEqual(result.candidates.map((row) => row.id), ["small"]);
+    assert.equal(result.bounded, true);
+    assert.ok(measureAiMatchPrompt(myProfile, result.candidates) <= budget);
+  });
+
+  test("returns no candidates when the profile already exceeds the prompt budget", () => {
+    const seekers = [candidate("a", ["Node.js"], ["React"])];
+    const result = selectAiMatchCandidates(myProfile, seekers, {
+      maxCandidates: 10,
+      promptCharBudget: 20,
+    });
+    assert.deepEqual(result.candidates, []);
+    assert.equal(result.evaluatedCount, 0);
     assert.equal(result.bounded, true);
   });
 
