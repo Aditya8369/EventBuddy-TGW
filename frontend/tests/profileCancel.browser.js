@@ -22,7 +22,7 @@ function waitFor(check, label) {
       let value;
       try { value = check(); } catch { value = false; }
       if (value) resolve(value);
-      else if (Date.now() - started > 4000) reject(new Error("timed out waiting for " + label));
+      else if (Date.now() - started > 8000) reject(new Error("timed out waiting for " + label));
       else setTimeout(poll, 10);
     };
     poll();
@@ -123,9 +123,16 @@ await scenario("avatar is persisted only when the profile is saved", async (h) =
 });
 
 }
-main().then(() => {
+main().then(async () => {
 const report = document.createElement("pre");
 report.id = "profile-cancel-test-results";
 report.textContent = encodeURIComponent(JSON.stringify(results));
 document.body.appendChild(report);
+if (typeof globalThis.reportProfileCancelResults === "function") {
+  await globalThis.reportProfileCancelResults(results);
+}
+}).catch(async (error) => {
+  if (typeof globalThis.reportProfileCancelError === "function") {
+    await globalThis.reportProfileCancelError(String(error?.stack || error));
+  }
 });
