@@ -56,14 +56,14 @@ The backend stores this structured report in `aiAnalysis`, with a `screenedAt` t
 
 These are distinct representations of the same AI assessment. Do not interpret `aiScore` as a separately calculated judge score. The schema also contains an `aiScorecard` field, but the current screening service does not populate it as part of this workflow.
 
-Organizers can retrieve an event's submissions, including populated participant and track details, through:
+Organizers can retrieve an event's submissions, including populated participant, round and track details, through:
 
 ```http
 GET /api/submissions/event/:eventId
 Authorization: Bearer <organizer-or-admin-token>
 ```
 
-The route checks that the caller is an admin or the event's organizer. The response contains a `submissions` array; inspect each submission's `status`, `shortlistStatus`, `aiAnalysis`, `aiScore`, `aiFeedback`, `aiDomains`, and `judgeOverrides` fields as applicable. The route is paginated with `page` and `limit` query parameters.
+The route checks that the caller is an admin or the event's organizer. The response contains a `submissions` array; inspect each submission's `status`, `shortlistStatus`, `aiAnalysis`, `aiScore`, `aiFeedback`, `aiDomains`, and `judgeOverrides` fields as applicable. The route is paginated with `page` and `limit` query parameters. Add `roundId`, `trackId` or both to list and count only the submissions of that round or track. The API returns `400` when the round or track does not belong to the event.
 
 ## 3. Event-specific evaluation criteria
 
