@@ -9,7 +9,6 @@ const { getMaxTokens } = require("../utils/aiConfig");
 const rateLimit = require("express-rate-limit");
 const User = require("../models/User");
 const emailService = require("../utils/emailService");
-const { promoteWaitlistedRegistrations } = require("../utils/waitlistService");
 const { MAX_TEAM_SIZE } = require("../constants/teamSize");
 const {
   promoteWaitlistedRegistrations,

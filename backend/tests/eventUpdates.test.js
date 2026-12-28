@@ -161,7 +161,7 @@ for (const field of ["minTeamSize", "maxTeamSize"]) {
         const create = t.mock.method(Event, "create", async (data) => data);
         const event = { _id: "event", organizer: "owner", status: "draft" };
         t.mock.method(Event, "findById", async () => event);
-        const write = t.mock.method(Event, "findByIdAndUpdate", () => {
+        const write = t.mock.method(Event, "findOneAndUpdate", () => {
           throw new Error("Invalid event should not be updated");
         });
         const { response, error } = await invokeEventRoute(path, method, {
@@ -189,7 +189,7 @@ for (const [minTeamSize, maxTeamSize] of [[1, 1], [2, 4], [3, 8]]) {
       const create = t.mock.method(Event, "create", async (data) => data);
       const event = { _id: "event", organizer: "owner", status: "draft" };
       t.mock.method(Event, "findById", async () => event);
-      const write = t.mock.method(Event, "findByIdAndUpdate", (id, { $set }) => ({
+      const write = t.mock.method(Event, "findOneAndUpdate", (_filter, { $set }) => ({
         populate: async () => ({ ...event, ...$set }),
       }));
       const { response, error } = await invokeEventRoute(path, method, {
@@ -214,7 +214,7 @@ for (const [label, path, method] of [
     const create = t.mock.method(Event, "create", async (data) => data);
     const event = { _id: "event", organizer: "owner", status: "draft" };
     t.mock.method(Event, "findById", async () => event);
-    const write = t.mock.method(Event, "findByIdAndUpdate", (id, { $set }) => ({
+    const write = t.mock.method(Event, "findOneAndUpdate", (_filter, { $set }) => ({
       populate: async () => ({ ...event, ...$set }),
     }));
     const { response, error } = await invokeEventRoute(path, method, {
