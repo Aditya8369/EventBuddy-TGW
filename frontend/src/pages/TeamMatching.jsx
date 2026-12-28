@@ -27,11 +27,15 @@ const TeamMatching = () => {
   const [requestError, setRequestError] = useState(null);
   const [seekersError, setSeekersError] = useState(null);
   const [filters, setFilters] = useState({ skill: "", lookingFor: "", experience: "", preferredTrack: "" });
+  const [debouncedFilters, setDebouncedFilters] = useState(filters);
   const [pagination, setPagination] = useState(null);
   const [moreLoading, setMoreLoading] = useState(false);
   const [suggestions, setSuggestions] = useState(null);
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
   const activeControllerRef = useRef(null);
+  const moreControllerRef = useRef(null);
+  const requestVersionRef = useRef(0);
+  const previousEventIdRef = useRef(eventId);
 
   // Profile form
   const [showProfileForm, setShowProfileForm] = useState(false);
@@ -62,8 +66,12 @@ const TeamMatching = () => {
 
   const fetchData = useCallback(async ({ reset = false } = {}) => {
     activeControllerRef.current?.abort();
+    moreControllerRef.current?.abort();
     const controller = new AbortController();
+    const requestVersion = ++requestVersionRef.current;
     activeControllerRef.current = controller;
+    moreControllerRef.current = null;
+    setMoreLoading(false);
 
     if (reset) {
       resetEventState();
@@ -78,8 +86,9 @@ const TeamMatching = () => {
         signal: controller.signal,
         page: 1,
         limit: 20,
-        filters: Object.fromEntries(Object.entries(filters).filter(([, value]) => value.trim())),
+        filters: Object.fromEntries(Object.entries(debouncedFilters).filter(([, value]) => value.trim())),
         onMyRequest: (r) => {
+          if (requestVersion !== requestVersionRef.current) return;
           setMyRequest(r);
           setSkills(r?.skills || []);
           setLookingFor(r?.lookingFor || []);
@@ -88,32 +97,63 @@ const TeamMatching = () => {
           setPreferredTrack(r?.preferredTrack || "");
         },
         onMyRequestError: (err) => {
+          if (requestVersion !== requestVersionRef.current) return;
           setRequestError(err?.response?.data?.message || err?.message || "Failed to load your team-seeking profile.");
         },
         onSeekers: (list, pageInfo) => {
+          if (requestVersion !== requestVersionRef.current) return;
           setSeekers(list);
           setPagination(pageInfo || null);
         },
         onSeekersError: (err) => {
+          if (requestVersion !== requestVersionRef.current) return;
           setSeekersError(err?.response?.data?.message || err?.message || "Failed to load active team seekers.");
         },
       });
     } finally {
-      if (!controller.signal.aborted && activeControllerRef.current === controller) {
+      if (!controller.signal.aborted && requestVersion === requestVersionRef.current && activeControllerRef.current === controller) {
         setLoading(false);
       }
     }
-  }, [eventId, resetEventState, filters]);
+  }, [eventId, resetEventState, debouncedFilters]);
 
   useEffect(() => {
-    fetchData({ reset: true });
+    if (JSON.stringify(filters) === JSON.stringify(debouncedFilters)) return undefined;
+    const timeout = setTimeout(() => setDebouncedFilters(filters), 300);
+    return () => clearTimeout(timeout);
+  }, [filters, debouncedFilters]);
+
+  useEffect(() => {
+    if (JSON.stringify(filters) === JSON.stringify(debouncedFilters)) return;
+    requestVersionRef.current += 1;
+    activeControllerRef.current?.abort();
+    moreControllerRef.current?.abort();
+    activeControllerRef.current = null;
+    moreControllerRef.current = null;
+    setSeekers([]);
+    setPagination(null);
+    setSeekersError(null);
+    setLoading(true);
+    setMoreLoading(false);
+  }, [filters, debouncedFilters]);
+
+  useEffect(() => {
+    const reset = previousEventIdRef.current !== eventId;
+    previousEventIdRef.current = eventId;
+    fetchData({ reset });
     return () => {
+      requestVersionRef.current += 1;
       activeControllerRef.current?.abort();
+      moreControllerRef.current?.abort();
     };
   }, [fetchData]);
 
   const handleLoadMore = async () => {
-    if (!pagination?.hasMore || moreLoading) return;
+    if (!pagination?.hasMore || moreLoading || JSON.stringify(filters) !== JSON.stringify(debouncedFilters)) return;
+    const requestVersion = requestVersionRef.current;
+    const controller = new AbortController();
+    moreControllerRef.current?.abort();
+    moreControllerRef.current = controller;
     setMoreLoading(true);
     setSeekersError(null);
     try {
@@ -121,14 +161,20 @@ const TeamMatching = () => {
       const result = await loadTeamSeekersPage(eventId, {
         page: nextPage,
         limit: pagination.limit || 20,
-        filters: Object.fromEntries(Object.entries(filters).filter(([, value]) => value.trim())),
+        filters: Object.fromEntries(Object.entries(debouncedFilters).filter(([, value]) => value.trim())),
+        signal: controller.signal,
       });
+      if (controller.signal.aborted || requestVersion !== requestVersionRef.current) return;
       setSeekers((current) => [...current, ...(result.seekers || [])]);
       setPagination(result.pagination || null);
     } catch (err) {
+      if (controller.signal.aborted || requestVersion !== requestVersionRef.current) return;
       setSeekersError(err?.response?.data?.message || err?.message || "Failed to load more seekers.");
     } finally {
-      setMoreLoading(false);
+      if (requestVersion === requestVersionRef.current && moreControllerRef.current === controller) {
+        moreControllerRef.current = null;
+        setMoreLoading(false);
+      }
     }
   };
 

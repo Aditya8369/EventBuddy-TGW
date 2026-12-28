@@ -479,6 +479,17 @@ describe("Team matching integration tests", () => {
     assert.equal(filtered.pagination.total, 2);
     assert.ok(filtered.seekers.every((row) => row.skills.includes("React")));
 
+    const filteredSecondPageResponse = await fetch(
+      `${baseUrl}/api/matching/event/event-1/seekers?page=2&limit=1&skill=React&lookingFor=Backend&experience=advanced&preferredTrack=Web`,
+      { headers: headersFor("user-one") }
+    );
+    const filteredSecondPage = await filteredSecondPageResponse.json();
+    assert.equal(filteredSecondPageResponse.status, 200);
+    assert.equal(filteredSecondPage.count, 1);
+    assert.equal(filteredSecondPage.pagination.total, 2);
+    assert.equal(filteredSecondPage.pagination.hasMore, false);
+    assert.ok(filteredSecondPage.seekers.every((row) => row.skills.includes("React")));
+
     const cappedResponse = await fetch(`${baseUrl}/api/matching/event/event-1/seekers?limit=500`, {
       headers: headersFor("user-one"),
     });

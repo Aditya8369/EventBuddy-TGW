@@ -108,31 +108,46 @@ test("treats malformed success payloads as errors (#318)", async () => {
   assert.deepEqual(calls, [["myRequestError"], ["seekersError"]]);
 });
 
-test("aborted slow response from previous event never invokes callbacks (#318)", async () => {
+test("aborted slow response cannot replace the current result set (#318)", async () => {
   const controllerA = new AbortController();
-  let resolveA;
+  const staleResponses = [];
   api.defaults.adapter = async (config) => {
     if (config.url.includes("/event-a/")) {
       return new Promise((resolve) => {
-        resolveA = () => resolve(reply(config, { success: true, teamRequest: { _id: "stale" }, seekers: [{ _id: "stale" }] }));
+        staleResponses.push(() => resolve(reply(config, config.url.endsWith("/my-request")
+          ? { success: true, teamRequest: { _id: "stale" } }
+          : { success: true, seekers: [{ _id: "stale" }] })));
       });
     }
-    return reply(config, { success: true, teamRequest: null, seekers: [] });
+    return reply(config, config.url.endsWith("/my-request")
+      ? { success: true, teamRequest: { _id: "current" } }
+      : { success: true, seekers: [{ _id: "current" }] });
   };
 
-  const callsA = [];
+  const calls = [];
   const loadA = loadTeamMatchingData("event-a", {
     signal: controllerA.signal,
-    onMyRequest: (r) => callsA.push(["myRequest", r]),
-    onMyRequestError: () => callsA.push(["myRequestError"]),
-    onSeekers: (s) => callsA.push(["seekers", s]),
-    onSeekersError: () => callsA.push(["seekersError"]),
+    onMyRequest: (r) => calls.push(["myRequest", r]),
+    onMyRequestError: () => calls.push(["myRequestError"]),
+    onSeekers: (s) => calls.push(["seekers", s]),
+    onSeekersError: () => calls.push(["seekersError"]),
   });
 
+  await new Promise((resolve) => setTimeout(resolve, 0));
   controllerA.abort();
-  if (resolveA) resolveA();
+  await loadTeamMatchingData("event-b", {
+    signal: new AbortController().signal,
+    onMyRequest: (r) => calls.push(["myRequest", r]),
+    onMyRequestError: () => calls.push(["myRequestError"]),
+    onSeekers: (s) => calls.push(["seekers", s]),
+    onSeekersError: () => calls.push(["seekersError"]),
+  });
+  for (const resolveStale of staleResponses) resolveStale();
   await loadA;
-  assert.deepEqual(callsA, []);
+  assert.deepEqual(calls, [
+    ["myRequest", { _id: "current" }],
+    ["seekers", [{ _id: "current" }]],
+  ]);
 });
 
 test("requests the requested seeker page with active filters and returns pagination metadata", async () => {
