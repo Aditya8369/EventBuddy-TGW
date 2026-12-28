@@ -2,6 +2,8 @@ const express = require("express");
 const router = express.Router();
 const TeamRequest = require("../models/TeamRequest");
 const Event = require("../models/Event");
+const Registration = require("../models/Registration");
+const User = require("../models/User");
 const { hasMatchingEligibility, filterEligibleSeekers } = require("../utils/matchingEligibility");
 const { protect, authorize } = require("../middlewares/auth");
 const { AppError } = require("../utils/errorHandler");
@@ -79,24 +81,92 @@ router.get(
 );
 
 // @route   GET /api/matching/event/:eventId/seekers
-// @desc    List all seeking participants for an event (any registered user)
+// @desc    List eligible seeking participants for an event with pagination and filters
 router.get(
   "/event/:eventId/seekers",
   protect,
   async (req, res, next) => {
     try {
-      const requests = await TeamRequest.find({
+      const MAX_LIMIT = 50;
+      const parsePositiveInteger = (value, fallback, name) => {
+        if (value === undefined) return fallback;
+        if (!/^\d+$/.test(String(value)) || Number(value) < 1) {
+          throw new AppError(`${name} must be a positive integer.`, 400);
+        }
+        return Number(value);
+      };
+      const page = parsePositiveInteger(req.query.page, 1, "page");
+      const requestedLimit = parsePositiveInteger(req.query.limit, 20, "limit");
+      const limit = Math.min(MAX_LIMIT, requestedLimit);
+      const experienceValues = ["beginner", "intermediate", "advanced", "expert"];
+      const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const readTextFilter = (name) => {
+        const value = req.query[name];
+        if (value === undefined || value === "") return "";
+        if (typeof value !== "string" || value.trim().length > 100) {
+          throw new AppError(`${name} must be a text value of at most 100 characters.`, 400);
+        }
+        return value.trim();
+      };
+      const skill = readTextFilter("skill");
+      const lookingFor = readTextFilter("lookingFor");
+      const preferredTrack = readTextFilter("preferredTrack");
+      const experience = readTextFilter("experience");
+      if (experience && !experienceValues.includes(experience)) {
+        throw new AppError("experience must be beginner, intermediate, advanced, or expert.", 400);
+      }
+
+      // Build the eligible participant set from registered participants and accepted team members.
+      // This lets MongoDB page/filter eligible seekers directly instead of loading every seeker.
+      const registrations = await Registration.find({
+        event: req.params.eventId,
+        status: "registered",
+      }).select("participant teamMembers.user teamMembers.email teamMembers.status").lean();
+      const eligibleIds = new Set();
+      const legacyEmails = new Set();
+      for (const registration of registrations) {
+        if (registration.participant) eligibleIds.add(String(registration.participant._id || registration.participant));
+        for (const member of registration.teamMembers || []) {
+          if (member.status !== "accepted") continue;
+          if (member.user) eligibleIds.add(String(member.user._id || member.user));
+          else if (member.email) legacyEmails.add(String(member.email).trim().toLowerCase());
+        }
+      }
+      if (legacyEmails.size) {
+        const legacyUsers = await User.find({ email: { $in: [...legacyEmails] } }).select("_id").lean();
+        for (const user of legacyUsers) eligibleIds.add(String(user._id));
+      }
+
+      const seekerFilter = {
         event: req.params.eventId,
         status: "seeking",
-      })
+        participant: { $in: [...eligibleIds] },
+      };
+      if (skill) seekerFilter.skills = { $regex: `^${escapeRegex(skill)}$`, $options: "i" };
+      if (lookingFor) seekerFilter.lookingFor = { $regex: `^${escapeRegex(lookingFor)}$`, $options: "i" };
+      if (experience) seekerFilter.experience = experience;
+      if (preferredTrack) seekerFilter.preferredTrack = { $regex: escapeRegex(preferredTrack), $options: "i" };
+
+      const total = eligibleIds.size
+        ? await TeamRequest.countDocuments(seekerFilter)
+        : 0;
+      const seekers = total ? await TeamRequest.find(seekerFilter)
         .populate("participant", "name email avatar")
-        .sort({ createdAt: -1 });
-      const seekers = await filterEligibleSeekers(req.params.eventId, requests);
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit) : [];
 
       res.status(200).json({
         success: true,
         count: seekers.length,
         seekers,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.ceil(total / limit),
+          hasMore: page * limit < total,
+        },
       });
     } catch (err) {
       next(err);

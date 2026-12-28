@@ -14,13 +14,17 @@ const openRouterClient = require("../utils/openRouterClient");
 const { errorHandler } = require("../utils/errorHandler");
 
 function makeQuery(result) {
+  let offset = 0;
+  let max = Infinity;
   const query = {
     select: () => query,
     populate: () => query,
     sort: () => query,
-    lean: () => Promise.resolve(result),
-    then: (resolve, reject) => Promise.resolve(result).then(resolve, reject),
-    catch: (reject) => Promise.resolve(result).catch(reject),
+    skip: (value) => { offset = value; return query; },
+    limit: (value) => { max = value; return query; },
+    lean: () => Promise.resolve(Array.isArray(result) ? result.slice(offset, offset + max) : result),
+    then: (resolve, reject) => Promise.resolve(Array.isArray(result) ? result.slice(offset, offset + max) : result).then(resolve, reject),
+    catch: (reject) => Promise.resolve(Array.isArray(result) ? result.slice(offset, offset + max) : result).catch(reject),
   };
   return query;
 }
@@ -74,6 +78,7 @@ describe("Team matching integration tests", () => {
     eventFindById: Event.findById,
     registrationFindOne: Registration.findOne,
     registrationFind: Registration.find,
+    userFind: User.find,
     teamRequestFindOne: TeamRequest.findOne,
     teamRequestFind: TeamRequest.find,
     teamRequestFindById: TeamRequest.findById,
@@ -106,7 +111,7 @@ describe("Team matching integration tests", () => {
 
   const registrationMatches = (reg, filter) =>
     idOf(filter.event) === event._id && reg.status === filter.status &&
-    filter.$or.some((clause) => {
+    (!filter.$or || filter.$or.some((clause) => {
       if (clause.participant) return clause.participant.$in.includes(reg.participant);
       const memberFilter = clause.teamMembers.$elemMatch;
       return reg.teamMembers.some((member) =>
@@ -115,7 +120,7 @@ describe("Team matching integration tests", () => {
           ? member.user == null && memberFilter.email.$in.includes(member.email)
           : memberFilter.user.$in.includes(member.user))
       );
-    });
+    }));
 
   before(async () => {
     process.env.JWT_SECRET =
@@ -128,6 +133,9 @@ describe("Team matching integration tests", () => {
       makeQuery(registrations.find((reg) => registrationMatches(reg, filter)) || null);
     Registration.find = (filter) =>
       makeQuery(registrations.filter((reg) => registrationMatches(reg, filter)));
+    User.find = (filter) => makeQuery(
+      Object.values(users).filter((user) => filter.email?.$in?.includes(user.email))
+    );
 
     TeamRequest.findOne = (filter) => {
       const found = teamRequests.find((request) => {
@@ -146,10 +154,20 @@ describe("Team matching integration tests", () => {
         if (filter.participant?.$ne && idOf(request.participant) === idOf(filter.participant.$ne)) {
           return false;
         }
+        if (filter.participant?.$in && !filter.participant.$in.some((id) => idOf(request.participant) === idOf(id))) return false;
+        for (const field of ["skills", "lookingFor", "preferredTrack"]) {
+          const expected = filter[field];
+          if (!expected) continue;
+          const values = Array.isArray(request[field]) ? request[field] : [request[field]];
+          const regex = new RegExp(expected.$regex, expected.$options);
+          if (!values.some((value) => regex.test(value || ""))) return false;
+        }
+        if (filter.experience && request.experience !== filter.experience) return false;
         return true;
       });
       return makeQuery(rows);
     };
+    TeamRequest.countDocuments = async (filter) => TeamRequest.find(filter).then((rows) => rows.length);
 
     TeamRequest.findById = (id) =>
       makeQuery(teamRequests.find((request) => request._id === idOf(id)) || null);
@@ -229,6 +247,7 @@ describe("Team matching integration tests", () => {
     Event.findById = originals.eventFindById;
     Registration.findOne = originals.registrationFindOne;
     Registration.find = originals.registrationFind;
+    User.find = originals.userFind;
     TeamRequest.findOne = originals.teamRequestFindOne;
     TeamRequest.find = originals.teamRequestFind;
     TeamRequest.findById = originals.teamRequestFindById;
@@ -417,6 +436,69 @@ describe("Team matching integration tests", () => {
     });
     assert.equal(cancelledCaller.status, 403);
     assert.equal(aiCalls, 0);
+  });
+
+  test("paginates eligible seekers, excludes unregistered seekers, and applies profile filters", async () => {
+    const profiles = [
+      { participant: "user-one", skills: ["React"], lookingFor: ["Backend"], experience: "advanced", preferredTrack: "Web" },
+      { participant: "user-two", skills: ["Python"], lookingFor: ["Design"], experience: "beginner", preferredTrack: "AI" },
+      { participant: "user-one", skills: ["React"], lookingFor: ["Backend"], experience: "advanced", preferredTrack: "Web" },
+      { participant: "user-two", skills: ["Node.js"], lookingFor: ["Backend"], experience: "advanced", preferredTrack: "Web" },
+      { participant: "user-one", skills: ["Go"], lookingFor: ["Backend"], experience: "advanced", preferredTrack: "Web" },
+      { participant: "user-outsider", skills: ["React"], lookingFor: ["Backend"], experience: "advanced", preferredTrack: "Web" },
+    ];
+    for (const profile of profiles) {
+      const row = createTeamRequest({ event: event._id, status: "seeking", ...profile });
+      row.participant = users[profile.participant];
+    }
+
+    const firstResponse = await fetch(`${baseUrl}/api/matching/event/event-1/seekers?page=1&limit=2`, {
+      headers: headersFor("user-one"),
+    });
+    const first = await firstResponse.json();
+    assert.equal(firstResponse.status, 200);
+    assert.equal(first.count, 2);
+    assert.equal(first.pagination.total, 5);
+    assert.equal(first.pagination.hasMore, true);
+    assert.equal(first.pagination.page, 1);
+
+    const secondResponse = await fetch(`${baseUrl}/api/matching/event/event-1/seekers?page=2&limit=2`, {
+      headers: headersFor("user-one"),
+    });
+    const second = await secondResponse.json();
+    assert.equal(second.count, 2);
+    assert.equal(second.pagination.hasMore, true);
+    assert.ok([...first.seekers, ...second.seekers].every((row) => row.participant._id !== "user-outsider"));
+
+    const filteredResponse = await fetch(
+      `${baseUrl}/api/matching/event/event-1/seekers?skill=React&lookingFor=Backend&experience=advanced&preferredTrack=Web`,
+      { headers: headersFor("user-one") }
+    );
+    const filtered = await filteredResponse.json();
+    assert.equal(filteredResponse.status, 200);
+    assert.equal(filtered.pagination.total, 2);
+    assert.ok(filtered.seekers.every((row) => row.skills.includes("React")));
+
+    const cappedResponse = await fetch(`${baseUrl}/api/matching/event/event-1/seekers?limit=500`, {
+      headers: headersFor("user-one"),
+    });
+    const capped = await cappedResponse.json();
+    assert.equal(capped.pagination.limit, 50);
+    assert.equal(capped.count, 5);
+  });
+
+  test("rejects unsupported experience filters and invalid page values", async () => {
+    const invalidExperience = await fetch(
+      `${baseUrl}/api/matching/event/event-1/seekers?experience=wizard`,
+      { headers: headersFor("user-one") }
+    );
+    assert.equal(invalidExperience.status, 400);
+
+    const invalidPage = await fetch(
+      `${baseUrl}/api/matching/event/event-1/seekers?page=0`,
+      { headers: headersFor("user-one") }
+    );
+    assert.equal(invalidPage.status, 400);
   });
 
   test("accepts linked and legacy team membership only after the specific invitation is accepted", async () => {

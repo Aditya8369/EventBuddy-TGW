@@ -2,7 +2,7 @@ import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { AxiosError } from "axios";
 import api from "../src/services/api.js";
-import { loadTeamMatchingData } from "../src/services/matchingService.js";
+import { loadTeamMatchingData, loadTeamSeekersPage } from "../src/services/matchingService.js";
 
 const originalAdapter = api.defaults.adapter;
 const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -133,4 +133,29 @@ test("aborted slow response from previous event never invokes callbacks (#318)",
   if (resolveA) resolveA();
   await loadA;
   assert.deepEqual(callsA, []);
+});
+
+test("requests the requested seeker page with active filters and returns pagination metadata", async () => {
+  const pagination = { page: 2, limit: 10, total: 17, totalPages: 2, hasMore: false };
+  const seekers = [{ _id: "s11" }];
+  api.defaults.adapter = async (config) => {
+    if (config.url.endsWith("/seekers")) {
+      assert.deepEqual(config.params, {
+        page: 2,
+        limit: 10,
+        skill: "React",
+        experience: "advanced",
+      });
+      return reply(config, { success: true, seekers, pagination });
+    }
+    return reply(config, { success: true, teamRequest: null });
+  };
+
+  const data = await loadTeamSeekersPage("event-a", {
+    page: 2,
+    limit: 10,
+    filters: { skill: "React", experience: "advanced" },
+  });
+  assert.deepEqual(data.seekers, seekers);
+  assert.deepEqual(data.pagination, pagination);
 });
