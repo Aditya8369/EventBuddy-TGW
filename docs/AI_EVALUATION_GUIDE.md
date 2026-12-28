@@ -73,7 +73,7 @@ An event can store `evaluationCriteria` entries. Each entry has:
 - `description`: optional guidance for the criterion;
 - `weight`: numeric weight from 0 to 100 (schema default: 25).
 
-When the AI evaluation service loads the event and finds one or more criteria, it adds their names, descriptions, and weights to the evaluation prompt and asks the model to use them. If there are no criteria, or the criteria lookup fails, the service falls back to the standard evaluation prompt.
+When the AI evaluation service loads valid custom criteria, it adds their names, descriptions, and weights to the evaluation prompt and asks the model to use them. Under the companion round-aware evaluation update (PR #291), only genuinely missing, empty, or invalid rubrics trigger fallback (round rubric -> event `evaluationCriteria` -> standard default prompt); unexpected database lookup failures while loading a round or event propagate to the screening queue to trigger retries rather than silently falling back to lower-precedence or default criteria (whereas on the current `main` baseline, `backend/utils/aiService.js` only reads `Event.evaluationCriteria` and catches lookup errors).
 
 The criteria are prompt guidance. While `PUT /api/events/:id/evaluation-criteria` validates criterion weights (`0`–`100`) and checks that non-empty criteria sum to `100 ± 1%`, the AI screening service (`backend/utils/aiService.js`) does **not** calculate a deterministic weighted total from the configured weights or guarantee that the model follows the rubric exactly. Review the returned assessment rather than treating the configured weights as a mathematical scoring contract.
 
@@ -115,8 +115,8 @@ Both `POST /api/rounds/event/:eventId` and `PUT /api/rounds/:roundId` validate `
 ### Separation from event criteria and current baseline scope
 
 - `Round.rubrics` and `Event.evaluationCriteria` are stored and managed independently. Creating, updating, or clearing a round's `rubrics` never mutates `Event.evaluationCriteria`, and updating `Event.evaluationCriteria` does not overwrite round-level `rubrics`.
-- An empty `rubrics: []` (or unconfigured round) represents fallback semantics to the event's `evaluationCriteria` or the default platform rubric.
-- **Current baseline behavior:** On the current baseline (`backend/utils/aiService.js`), `evaluateSubmission` still loads `Event.evaluationCriteria` for the AI screening prompt and does **not** yet resolve `Round.rubrics` into AI screening prompts or store rubric snapshots. Round rubric configuration stores and validates per-round criteria without mutating event criteria or altering current event-level AI prompt resolution.
+- An empty `rubrics: []`, unconfigured round, or invalid rubric represents fallback semantics to the event's `evaluationCriteria` or the default platform rubric. Under the companion round-aware evaluation update (PR #291), only missing, empty, or invalid rubrics trigger this fallback; unexpected database lookup failures propagate to the screening queue to trigger retries rather than silently falling back.
+- **Current baseline behavior:** On the current baseline (`backend/utils/aiService.js`), `evaluateSubmission` still loads `Event.evaluationCriteria` for the AI screening prompt (catching lookup exceptions) and does **not** yet resolve `Round.rubrics` into AI screening prompts or store rubric snapshots. Round rubric configuration stores and validates per-round criteria without mutating event criteria or altering current event-level AI prompt resolution.
 
 ## 5. Queueing or rerunning screening
 
@@ -208,19 +208,22 @@ The current override route applies the role middleware but does not perform the 
 
 ## 9. Screening failures and recovery
 
-If file retrieval, text extraction, the AI request, or result parsing fails, the queue logs the error and attempts to set the submission back to `status: "submitted"`. It writes an `aiFeedback` message beginning with `AI Screening Failed:` followed by the error message.
+If file retrieval, text extraction, rubric/event database lookup, the AI request, or result parsing fails, the queue logs the error and compares the attempt count against `maxAttempts` (default `3`, configurable via `AI_SCREENING_MAX_ATTEMPTS`):
 
-The AI client explicitly handles common provider failures such as exhausted credits (HTTP 402), rate limits (HTTP 429), and request timeouts. Other errors can also reach the queue's failure handler. A failed item is no longer `screening_pending`, so the queue's pending-item scan will not automatically retry it.
+- **Retryable attempts (`attempts < maxAttempts`):** The queue returns the submission to `status: "screening_pending"` (`screeningStatus: "queued"`), records `screeningRetryAt` using exponential backoff (`retryBaseDelayMs * 2 ** (attempts - 1)`, default base `30` seconds via `AI_SCREENING_RETRY_BASE_DELAY_MS`), and writes an `aiFeedback` message noting the failed attempt and scheduled retry.
+- **Terminal failure (`attempts >= maxAttempts`):** The queue sets the submission back to `status: "submitted"` (`screeningStatus: "failed"`), clears `screeningRetryAt`, and writes an `aiFeedback` message beginning with `AI Screening Failed after <attempts> attempts:` followed by the error message. Once a submission reaches terminal failure, it is no longer `screening_pending`, so the queue's pending-item scan will not automatically retry it again without manual re-queueing.
 
-**Recovery steps:**
+The AI client explicitly handles common provider failures such as exhausted credits (HTTP 402), rate limits (HTTP 429), and request timeouts. Other errors (including propagated database lookup failures) can also reach the queue's failure handler.
+
+**Recovery steps for terminal failures:**
 
 1. Open the event submissions list and locate the affected submission.
-2. Check that `status` is `submitted` and that `aiFeedback` contains the screening failure message.
-3. Resolve the underlying issue where possible (for example, verify the stored deliverable is accessible or ask the service operator to check AI provider availability/credits).
+2. Check that `status` is `submitted` (`screeningStatus: "failed"`) and that `aiFeedback` contains the screening failure message.
+3. Resolve the underlying issue where possible (for example, verify the stored deliverable is accessible, check database connectivity, or ask the service operator to check AI provider availability/credits).
 4. An event organizer/admin can queue that submission again using `POST /api/submissions/:id/re-screen` (or `/screen`), or queue the event using `POST /api/submissions/event/:eventId/batch-screen`.
 5. Re-fetch the submission and confirm that it returns to `screened` with updated AI result fields.
 
-The guide does not promise automatic retry, a retry schedule, or guaranteed recovery. If the backend cannot save the failure state, inspect the server logs and database record with an administrator.
+Guaranteed recovery is not promised after retries are exhausted. If the backend cannot save the failure state, inspect the server logs and database record with an administrator.
 
 ## 10. Round-based scoring and progression
 
