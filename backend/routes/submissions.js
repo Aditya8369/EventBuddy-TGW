@@ -9,6 +9,11 @@ const Track = require("../models/Track");
 const Round = require("../models/Round");
 const { protect, authorize } = require("../middlewares/auth");
 const { AppError } = require("../utils/errorHandler");
+const {
+  DEFAULT_LIST_PAGE_SIZE,
+  MAX_LIST_PAGE_SIZE,
+  parsePaginationQuery,
+} = require("../utils/pagination");
 const { upload, validateFileContent } = require("../middlewares/fileUpload");
 const storageService = require("../utils/storageService");
 const screeningQueue = require("../utils/screeningQueue");
@@ -44,6 +49,12 @@ const updateSubmissionStatusSchema = z.object({
     }),
   }),
 });
+
+// Arrays and objects from the query string fail the string check, so only a plain ID reaches MongoDB.
+const belongsToEvent = async (Model, id, eventId) =>
+  typeof id === "string" &&
+  isObjectIdOrHexString(id) &&
+  (await Model.exists({ _id: { $eq: id }, event: eventId })) !== null;
 
 // Lazy load export libraries
 let ExcelJS = null;
@@ -799,7 +810,7 @@ router.get(
 );
 
 // @route   GET /api/submissions/event/:eventId
-// @desc    List all submissions for an event (Organizer only, owner check)
+// @desc    List submissions for an event, optionally of one round and/or track (Organizer only, owner check)
 router.get(
   "/event/:eventId",
   protect,
@@ -814,13 +825,31 @@ router.get(
         return next(new AppError("Not authorized to view submissions for this event.", 403));
       }
 
-      const page = parseInt(req.query.page, 10) || 1;
-      const limit = parseInt(req.query.limit, 10) || 20;
-      const skip = (page - 1) * limit;
+      const pagination = parsePaginationQuery(req.query, {
+        defaultLimit: DEFAULT_LIST_PAGE_SIZE,
+        maxLimit: MAX_LIST_PAGE_SIZE,
+      });
+      if (pagination.error) {
+        return next(new AppError(pagination.error, 400));
+      }
+      const { page, limit, skip } = pagination;
 
-      const totalCount = await Submission.countDocuments({ event: req.params.eventId });
-      const submissions = await Submission.find({ event: req.params.eventId })
+      const { roundId = "", trackId = "" } = req.query;
+      if (roundId !== "" && !(await belongsToEvent(Round, roundId, event._id))) {
+        return next(new AppError("Invalid round for this event.", 400));
+      }
+      if (trackId !== "" && !(await belongsToEvent(Track, trackId, event._id))) {
+        return next(new AppError("Invalid track for this event.", 400));
+      }
+
+      const filter = { event: event._id };
+      if (roundId) filter.round = { $eq: roundId };
+      if (trackId) filter.track = { $eq: trackId };
+
+      const totalCount = await Submission.countDocuments(filter);
+      const submissions = await Submission.find(filter)
         .populate("participant", "name email avatar")
+        .populate("round", "name")
         .populate("track", "name")
         .sort({ submittedAt: -1 })
         .skip(skip)
