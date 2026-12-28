@@ -70,7 +70,7 @@ test("every request is bounded and carries the abort signal", async () => {
     return get(url, options);
   };
   await loadNextWaitlistPage(api, "event", loaded, signal);
-  assert.deepEqual(api.pages, [2, 1]);
+  assert.deepEqual(api.pages, [2, 1, 2]);
 });
 
 test("nobody is skipped when someone ahead leaves, even if the total stays the same", async () => {
@@ -90,7 +90,7 @@ test("only the pages behind a change are read again", async () => {
   api.queue.splice(64, 1);
 
   assertMatchesQueue(await loadNextWaitlistPage(api, "event", loaded), api, 99);
-  assert.deepEqual(api.pages, [5, 4, 3]);
+  assert.deepEqual(api.pages, [5, 4, 3, 5]);
 });
 
 test("someone joining at the end does not reload the earlier pages", async () => {
@@ -100,7 +100,7 @@ test("someone joining at the end does not reload the earlier pages", async () =>
   api.queue.push({ _id: "newcomer" });
 
   assertMatchesQueue(await loadNextWaitlistPage(api, "event", loaded), api, 60);
-  assert.deepEqual(api.pages, [3, 2]);
+  assert.deepEqual(api.pages, [3, 2, 3]);
 });
 
 test("someone who leaves and joins again is listed once, at the new place", async () => {
@@ -127,6 +127,20 @@ test("a page that changed inside but ends with the same entry is read again", as
   assertMatchesQueue(await loadNextWaitlistPage(api, "event", loaded), api, 21);
 });
 
+test("a page with the same people is read again if they left and joined again", async () => {
+  const api = waitlistApi(45);
+  const loaded = await loadPages(api, 2);
+
+  // Everyone behind r20 joins again after the newcomer, so only page 1 looks different.
+  api.queue = [
+    ...api.queue.slice(1, 20),
+    { _id: "newcomer" },
+    ...api.queue.slice(20).map((entry) => ({ ...entry, waitlistedAt: "later" })),
+  ];
+
+  assertMatchesQueue(await loadNextWaitlistPage(api, "event", loaded), api, 45);
+});
+
 test("entries that left are dropped when the queue gets shorter than the loaded pages", async () => {
   const api = waitlistApi(45);
   const loaded = await loadPages(api, 2);
@@ -138,9 +152,9 @@ test("entries that left are dropped when the queue gets shorter than the loaded 
   assert.equal(shorter.hasMore, false);
 });
 
-test("an entry that moves up between two requests is kept once", async () => {
+test("a queue that never rests ends the load, and the next one repairs the list", async () => {
   const api = waitlistApi(45);
-  const loaded = await loadPages(api, 1);
+  let loaded = await loadPages(api, 1);
 
   const { get } = api;
   api.get = async (url, options) => {
@@ -149,8 +163,15 @@ test("an entry that moves up between two requests is kept once", async () => {
     return response;
   };
 
-  const { entries } = await loadNextWaitlistPage(api, "event", loaded);
-  assert.deepEqual(ids(entries), ids(api.queue.slice(0, 39)));
+  loaded = await loadNextWaitlistPage(api, "event", loaded);
+  assert.deepEqual(api.pages, [2, 1, 2, 1, 2, 1, 2, 1]);
+  assert.deepEqual(ids(loaded.entries), ids(api.queue.slice(0, 39)));
+  assert.equal(loaded.hasMore, true);
+
+  api.get = get;
+  loaded = await loadNextWaitlistPage(api, "event", loaded);
+  assertMatchesQueue(loaded, api, 41);
+  assert.equal(loaded.hasMore, false);
 });
 
 // The queue changes after the new page is read and before the loaded ones are read again.
@@ -166,33 +187,44 @@ function changeAfterPage(api, page, change) {
   };
 }
 
-test("the total is the one of the last answer", async () => {
+for (const [what, change, length] of [
+  ["leaves the new page", (queue) => queue.splice(22, 1), 24],
+  ["leaves the new page and someone else joins", (queue) => { queue.splice(22, 1); queue.push({ _id: "newcomer" }); }, 25],
+  ["leaves an earlier page", (queue) => queue.shift(), 24],
+  ["leaves an earlier page and joins again", (queue) => queue.push(...queue.splice(4, 1)), 25],
+]) {
+  test(`the list is right when someone ${what} during the requests`, async () => {
+    const api = waitlistApi(25);
+    const loaded = await loadPages(api, 1);
+    changeAfterPage(api, 2, change);
+
+    const next = await loadNextWaitlistPage(api, "event", loaded);
+    assert.equal(next.totalCount, length);
+    assertMatchesQueue(next, api, length);
+    assert.equal(next.hasMore, false);
+    assert.deepEqual(api.pages, [2, 1, 2, 1, 2]);
+  });
+}
+
+test("someone who joins during the requests does not start another round", async () => {
   const api = waitlistApi(25);
   const loaded = await loadPages(api, 1);
+  changeAfterPage(api, 2, (queue) => queue.push({ _id: "newcomer" }));
 
-  changeAfterPage(api, 2, (queue) => queue.shift());
-
-  const next = await loadNextWaitlistPage(api, "event", loaded);
-  assert.deepEqual(ids(next.entries), ids(api.queue));
-  assert.equal(next.totalCount, 24);
-  assert.equal(next.hasMore, false);
+  assertMatchesQueue(await loadNextWaitlistPage(api, "event", loaded), api, 26);
+  assert.deepEqual(api.pages, [2, 1, 2]);
 });
 
-test("someone who joined during the requests can still be loaded", async () => {
-  const api = waitlistApi(25);
-  let loaded = await loadPages(api, 1);
+test("a new page that is empty by now does not count as loaded", async () => {
+  const api = waitlistApi(45);
+  const loaded = await loadPages(api, 2);
+  api.queue.length = 40;
+  changeAfterPage(api, 3, (queue) => queue.splice(30, 1));
 
-  // Twice in a row. The second time the new page is empty, and it must not count as loaded.
-  for (let turn = 0; turn < 2; turn++) {
-    changeAfterPage(api, 2, (queue) => queue.push(...queue.splice(4, 1)));
-    loaded = await loadNextWaitlistPage(api, "event", loaded);
-    assert.equal(loaded.entries.length, 24);
-    assert.equal(loaded.hasMore, true);
-  }
-
-  loaded = await loadNextWaitlistPage(api, "event", loaded);
-  assertMatchesQueue(loaded, api, 25);
-  assert.equal(loaded.hasMore, false);
+  const next = await loadNextWaitlistPage(api, "event", loaded);
+  assertMatchesQueue(next, api, 39);
+  assert.equal(next.pages.length, 2);
+  assert.equal(next.hasMore, false);
 });
 
 test("a failed page leaves the loaded entries alone and can be tried again", async () => {

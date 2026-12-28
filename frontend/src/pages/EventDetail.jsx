@@ -520,7 +520,7 @@ const EventDetail = () => {
               </div>
             )}
 
-            {(waitlistError || waitlist.totalCount > WAITLIST_PAGE_SIZE) && (
+            {(waitlistError || waitlist.hasMore || waitlist.totalCount > WAITLIST_PAGE_SIZE) && (
               <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
                 <div className="space-y-1 text-xs text-center sm:text-left">
                   {waitlist.pages.length > 0 && (
