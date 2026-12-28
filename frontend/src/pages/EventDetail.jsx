@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useContext } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import api from "../services/api";
+import { canManageEvent } from "../utils/eventPermissions";
 import { getRegistrationClosedReason } from "../utils/registrationEligibility.js";
 import { loadEventDetails } from "../services/eventService";
 import { AuthContext } from "../context/AuthContext";
@@ -14,6 +15,7 @@ import AnnouncementsFeed from '../components/features/AnnouncementsFeed';
 import RoundManager from '../components/features/RoundManager';
 import JudgePanel from '../components/features/JudgePanel';
 import DualLiveTimer from '../components/live/DualLiveTimer';
+import { selectActiveRound, getNoActiveRoundState } from '../utils/activeRound';
 import LiveAnnouncementBanner from '../components/live/LiveAnnouncementBanner';
 import TeamMonitoringDrawer from '../components/live/TeamMonitoringDrawer';
 import CommunityChat from '../components/community/CommunityChat';
@@ -340,7 +342,8 @@ const EventDetail = () => {
         {/* Dual Synchronized Live Timer */}
         <DualLiveTimer
           event={event}
-          activeRound={rounds.find((r) => r.status === "active") || rounds[0]}
+          activeRound={selectActiveRound(rounds)}
+          noActiveRoundState={getNoActiveRoundState(rounds)}
           isOrganizer={isOrganizer}
           socket={socket}
         />
@@ -635,7 +638,7 @@ const EventDetail = () => {
             <Award className="h-5 w-5" />
             <span>Rounds</span>
           </h3>
-          <RoundManager eventId={id} isOrganizer={isOrganizer} />
+          <RoundManager eventId={id} isOrganizer={canManageEvent(user, event)} />
         </div>
 
         {/* Announcements Section */}

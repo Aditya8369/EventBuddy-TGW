@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import EvaluationRubricEditor from "../components/features/EvaluationRubricEditor";
 import RoundManager from "../components/features/RoundManager";
+import { canManageEvent } from "../utils/eventPermissions";
 import { formatEventDateInputs, resolveEventDateInputs } from "../utils/eventDateInputs";
 
 import SubmissionLoadMore from "../components/features/SubmissionLoadMore";
@@ -19,7 +20,6 @@ const EventEdit = () => {
   const { id } = useParams();
   const navigate = useNavigate();
   const { user } = useContext(AuthContext);
-  const [eventOwnerId, setEventOwnerId] = useState(null);
 
   // Tab State
   const [activeTab, setActiveTab] = useState("settings"); // "settings" | "submissions"
@@ -31,6 +31,7 @@ const EventEdit = () => {
 
   // Event Details State
   const savedEvent = useRef({});
+  const [organizer, setOrganizer] = useState(null);
   const [formData, setFormData] = useState({
     title: "",
     description: "",
@@ -81,7 +82,7 @@ const EventEdit = () => {
       if (eventRes.data && eventRes.data.success) {
         const ev = eventRes.data.event;
         savedEvent.current = ev;
-        setEventOwnerId(ev?.organizer?._id || ev?.organizer || null);
+        setOrganizer(ev.organizer);
 
         setFormData({
           title: ev.title || "",
@@ -456,15 +457,7 @@ const EventEdit = () => {
               />
             </div>
             <div className="glass-card p-6 sm:p-8">
-              <RoundManager
-                eventId={id}
-                isOrganizer={Boolean(
-                  user &&
-                    eventOwnerId &&
-                    (user.role === "admin" ||
-                      String(eventOwnerId) === String(user.id || user._id))
-                )}
-              />
+              <RoundManager eventId={id} isOrganizer={canManageEvent(user, { organizer })} />
             </div>
           </div>
         ) : activeTab === "settings" ? (
