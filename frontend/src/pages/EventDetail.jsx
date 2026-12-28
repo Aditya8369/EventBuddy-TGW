@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useContext } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import api from "../services/api";
+import { canManageEvent } from "../utils/eventPermissions";
 import { getRegistrationClosedReason } from "../utils/registrationEligibility.js";
+import { getSubmissionClosedReason } from "../utils/submissionEligibility.js";
 import { loadEventDetails } from "../services/eventService";
 import { AuthContext } from "../context/AuthContext";
 import { toast } from "react-hot-toast";
@@ -304,6 +306,7 @@ const EventDetail = () => {
 
   const registrationClosedReason = getRegistrationClosedReason(event);
   const regOpen = registrationClosedReason === null;
+  const submissionClosedReason = getSubmissionClosedReason(event);
   const isOrganizer = user && event && String(event.organizer?._id) === String(user?.id);
   const canManageWaitlist = Boolean(user && event && (user.role === "admin" || isOrganizer));
 
@@ -566,18 +569,22 @@ const EventDetail = () => {
               </button> : <p className="text-sm text-slate-400">{registrationClosedReason}</p>
             ) : user.role === "participant" ? (
               isRegistered ? (
-                // Registered participant -> can submit project deliverable
+                // Registered participant -> can submit while the window is open
                 <div className="flex flex-col sm:flex-row items-center gap-3">
                   <span className="text-[10px] font-bold uppercase tracking-wider bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-3 py-1.5 rounded-lg flex items-center gap-1.5">
                     <CheckCircle className="h-4 w-4" /> Confirmed
                   </span>
-                  <Link
-                    to={`/participant/events/${event._id}/submit`}
-                    className="btn-primary inline-flex items-center gap-1.5 text-xs py-2.5 px-4 uppercase tracking-wider font-bold"
-                  >
-                    <span>Submit Project</span>
-                    <ArrowRight className="h-4 w-4" />
-                  </Link>
+                  {submissionClosedReason ? (
+                    <p className="text-sm text-slate-400">{submissionClosedReason}</p>
+                  ) : (
+                    <Link
+                      to={`/participant/events/${event._id}/submit`}
+                      className="btn-primary inline-flex items-center gap-1.5 text-xs py-2.5 px-4 uppercase tracking-wider font-bold"
+                    >
+                      <span>Submit Project</span>
+                      <ArrowRight className="h-4 w-4" />
+                    </Link>
+                  )}
                 </div>
               ) : isWaitlisted ? (
                 <div className="flex items-center gap-3">
@@ -637,7 +644,7 @@ const EventDetail = () => {
             <Award className="h-5 w-5" />
             <span>Rounds</span>
           </h3>
-          <RoundManager eventId={id} isOrganizer={isOrganizer} />
+          <RoundManager eventId={id} isOrganizer={canManageEvent(user, event)} />
         </div>
 
         {/* Announcements Section */}
