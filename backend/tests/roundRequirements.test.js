@@ -341,4 +341,49 @@ describe("Submission route round requirement enforcement (#279)", () => {
       null
     );
   });
+
+  test("API route rejects malformed URLs and unsupported protocols before upload while accepting valid http/https URLs", async (t) => {
+    const { upload, create } = setupSubmissionMocks(t, {
+      requireRepoUrl: true,
+      requireDemoUrl: true,
+      requireVideoUrl: true,
+      requirePitchDeck: false,
+    });
+
+    for (const [field, validBase] of [
+      ["repoUrl", { demoUrl: "https://demo.example.com", videoUrl: "https://youtu.be/demo" }],
+      ["demoUrl", { repoUrl: "https://github.com/org/repo", videoUrl: "https://youtu.be/demo" }],
+      ["videoUrl", { repoUrl: "https://github.com/org/repo", demoUrl: "http://localhost:3000/demo" }],
+    ]) {
+      for (const badValue of [
+        "not-a-url",
+        "github.com/org/repo",
+        "https://",
+        "https://example .com/path",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "ftp://files.example.com/archive.zip",
+        "file:///etc/passwd",
+      ]) {
+        const res = await invokeSubmit({ body: { ...validBase, [field]: badValue }, file: null });
+        assert.equal(res.error?.statusCode, 400, `${field}=${badValue} should return 400`);
+        assert.match(res.error.message, /valid http:\/\/ or https:\/\/ URL/i);
+      }
+    }
+
+    assert.equal(upload.mock.callCount(), 0);
+    assert.equal(create.mock.callCount(), 0);
+
+    const validHttp = await invokeSubmit({
+      body: {
+        repoUrl: "http://localhost:3000/org/repo",
+        demoUrl: "https://demo.example.com/app?round=1",
+        videoUrl: "https://youtu.be/abc123?t=10",
+      },
+      file: null,
+    });
+    assert.equal(validHttp.error, undefined);
+    assert.equal(validHttp.status, 201);
+    assert.equal(create.mock.callCount(), 1);
+  });
 });

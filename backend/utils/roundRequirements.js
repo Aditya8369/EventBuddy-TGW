@@ -13,10 +13,44 @@ const DEFAULT_ROUND_SUBMISSION_REQUIREMENTS = Object.freeze({
 });
 
 const URL_REQUIREMENT_RULES = [
-  ["requireRepoUrl", "repoUrl", "Code repository URL is required for this round."],
-  ["requireDemoUrl", "demoUrl", "Live demo URL is required for this round."],
-  ["requireVideoUrl", "videoUrl", "Demo video URL is required for this round."],
+  [
+    "requireRepoUrl",
+    "repoUrl",
+    "Code repository URL is required for this round.",
+    "Code repository URL must be a valid http:// or https:// URL.",
+  ],
+  [
+    "requireDemoUrl",
+    "demoUrl",
+    "Live demo URL is required for this round.",
+    "Live demo URL must be a valid http:// or https:// URL.",
+  ],
+  [
+    "requireVideoUrl",
+    "videoUrl",
+    "Demo video URL is required for this round.",
+    "Demo video URL must be a valid http:// or https:// URL.",
+  ],
 ];
+
+/**
+ * Validate that a submitted URL parses cleanly and uses an explicit `http:` or `https:` protocol.
+ */
+function isValidSubmissionUrl(rawUrl) {
+  if (typeof rawUrl !== "string") {
+    return false;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F\s]/.test(trimmed)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Validate and normalize round `submissionRequirements` on create or update.
@@ -66,11 +100,14 @@ function validateSubmissionAgainstRound(round, { repoUrl, demoUrl, videoUrl, has
   }
 
   const values = { repoUrl, demoUrl, videoUrl };
-  for (const [flag, field, message] of URL_REQUIREMENT_RULES) {
+  for (const [flag, field, missingMessage, invalidMessage] of URL_REQUIREMENT_RULES) {
     if (requirements[flag] === true) {
       const val = values[field];
       if (typeof val !== "string" || !val.trim()) {
-        return { error: message };
+        return { error: missingMessage };
+      }
+      if (!isValidSubmissionUrl(val)) {
+        return { error: invalidMessage };
       }
     }
   }
