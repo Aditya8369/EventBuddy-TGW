@@ -136,12 +136,53 @@ const submissionSchema = new mongoose.Schema(
       shortlistRecommendation: { type: Boolean, default: false },
       shortlistReason: { type: String, default: "" },
       screenedAt: { type: Date, default: null },
+      screeningRunId: { type: String, default: null },
+      rubricSnapshot: {
+        type: new mongoose.Schema(
+          {
+            source: {
+              type: String,
+              enum: ["round", "event", "default"],
+            },
+            roundId: { type: String, default: null },
+            eventId: { type: String, default: null },
+            version: { type: String, default: null },
+            criteria: [
+              {
+                _id: false,
+                name: { type: String },
+                description: { type: String, default: "" },
+                weight: { type: Number },
+              },
+            ],
+            resolvedAt: { type: Date, default: null },
+          },
+          { _id: false }
+        ),
+        default: null,
+      },
       screeningHistory: { type: Array, default: [] }
     },
     shortlistStatus: {
       type: String,
       enum: ["pending", "shortlisted", "rejected"],
       default: "pending",
+    },
+    manualDecision: {
+      status: {
+        type: String,
+        enum: ["shortlisted", "rejected", "winner", null],
+        default: null,
+      },
+      decidedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User",
+        default: null,
+      },
+      decidedAt: {
+        type: Date,
+        default: null,
+      },
     },
     aiScore: {
       type: Number,
