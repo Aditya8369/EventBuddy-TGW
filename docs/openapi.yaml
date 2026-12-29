@@ -34,6 +34,9 @@
       "name": "forms"
     },
     {
+      "name": "tracks"
+    },
+    {
       "name": "System"
     }
   ],
@@ -5203,6 +5206,24 @@
               "type": "string"
             },
             "description": "MongoDB event ID."
+          },
+          {
+            "name": "roundId",
+            "in": "query",
+            "required": false,
+            "description": "Only list submissions of this round. A round that does not belong to the event returns 400.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "trackId",
+            "in": "query",
+            "required": false,
+            "description": "Only list submissions of this track. A track that does not belong to the event returns 400.",
+            "schema": {
+              "type": "string"
+            }
           }
         ]
       }
@@ -5563,6 +5584,16 @@
               }
             }
           },
+          "409": {
+            "description": "AI screening is already in progress for this submission.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Unexpected server error.",
             "content": {
@@ -5642,6 +5673,16 @@
           },
           "404": {
             "description": "Requested resource was not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AI screening is already in progress for this submission.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6892,6 +6933,93 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RoundAdvancementConflictError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tracks/{id}": {
+      "delete": {
+        "summary": "Delete a track",
+        "description": "A track that any submission uses is kept, so submissions and exports do not lose its name. Required role: organizer who owns the event, or admin.",
+        "tags": [
+          "tracks"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "MongoDB track ID."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Track deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication is missing or invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated user does not have permission.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Track not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The track has submissions, so it was not deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
