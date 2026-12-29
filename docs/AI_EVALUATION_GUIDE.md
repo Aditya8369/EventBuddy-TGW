@@ -16,8 +16,8 @@ The queue processes one submission at a time in the running backend process:
 2. It reads the uploaded deliverable from its storage URL or local path.
 3. It extracts text from the file.
 4. It looks up the submission's track name when a track is associated with it.
-5. It calls the AI evaluation service with the extracted text, project title, description, track, and any event evaluation criteria.
-6. On success, it saves the AI result fields and changes the status to `screened`.
+5. It calls the AI evaluation service with the extracted text, project title, description, track, and the resolved evaluation rubric (checking the submission's associated round first, then the event's evaluation criteria, then the default prompt).
+6. On success, it saves the AI result fields (including `aiAnalysis.rubricSnapshot`, `aiAnalysis.screeningRunId`, and preserved `aiAnalysis.screeningHistory`) and changes the status to `screened`.
 
 The queue also attempts to resume pending work after the backend starts. A successful HTTP response from a queueing endpoint means the work was queued; it does not mean screening has completed. Refresh or re-fetch the submission to see its latest state.
 
@@ -47,7 +47,7 @@ The screening prompt asks the AI service for a structured assessment containing:
 - a short `summary`, `strengths`, and `weaknesses`;
 - `shortlistRecommendation` and `shortlistReason`.
 
-The backend stores this structured report in `aiAnalysis`, with a `screenedAt` timestamp. It also stores compatibility fields:
+The backend stores this structured report in `aiAnalysis`, with a `screenedAt` timestamp, a `screeningRunId` identifier, and an immutable `rubricSnapshot` describing the exact rubric resolved for that screening run. It also stores compatibility fields:
 
 - `aiScore`: `overallScore × 10`, giving the legacy 10–100 scale;
 - `aiFeedback`: the AI summary;
@@ -56,28 +56,47 @@ The backend stores this structured report in `aiAnalysis`, with a `screenedAt` t
 
 These are distinct representations of the same AI assessment. Do not interpret `aiScore` as a separately calculated judge score. The schema also contains an `aiScorecard` field, but the current screening service does not populate it as part of this workflow.
 
-Organizers can retrieve an event's submissions, including populated participant and track details, through:
+Organizers can retrieve an event's submissions, including populated participant, round and track details, through:
 
 ```http
 GET /api/submissions/event/:eventId
 Authorization: Bearer <organizer-or-admin-token>
 ```
 
-The route checks that the caller is an admin or the event's organizer. The response contains a `submissions` array; inspect each submission's `status`, `shortlistStatus`, `aiAnalysis`, `aiScore`, `aiFeedback`, `aiDomains`, and `judgeOverrides` fields as applicable. The route is paginated with `page` and `limit` query parameters.
+The route checks that the caller is an admin or the event's organizer. The response contains a `submissions` array; inspect each submission's `status`, `shortlistStatus`, `aiAnalysis`, `aiScore`, `aiFeedback`, `aiDomains`, and `judgeOverrides` fields as applicable. The route is paginated with `page` and `limit` query parameters. Add `roundId`, `trackId` or both to list and count only the submissions of that round or track. The API returns `400` when the round or track does not belong to the event.
 
-## 3. Event-specific evaluation criteria
+## 3. Rubric resolution precedence and historical snapshots
 
-An event can store `evaluationCriteria` entries. Each entry has:
+When evaluating a submission, `backend/utils/rubricResolver.js` resolves the active rubric using deterministic precedence:
 
-- `name`: criterion name;
-- `description`: optional guidance for the criterion;
-- `weight`: numeric weight from 0 to 100 (schema default: 25).
+1. **Selected round rubric (`source: "round"`):** If `submission.round` is set, the resolver verifies that the round belongs to `submission.event` (preventing cross-event rubric leakage) and validates `round.rubrics`. Organizers can set or update `rubrics` on `POST /api/rounds/event/:eventId` and `PUT /api/rounds/:roundId` (passing `rubrics: []` clears the round's custom rubric and restores fallback).
+2. **Event evaluation criteria (`source: "event"`):** If the submission has no round, the round does not belong to the event, or `round.rubrics` is missing, empty, or invalid, the resolver falls back to `event.evaluationCriteria`.
+3. **Default evaluation rubric (`source: "default"`):** If neither the round nor the event has a valid custom rubric, the resolver falls back to the standard evaluation prompt (`criteria: []`) without inventing criteria or weights.
 
-When the AI evaluation service loads the event and finds one or more criteria, it adds their names, descriptions, and weights to the evaluation prompt and asks the model to use them. If there are no criteria, or the criteria lookup fails, the service falls back to the standard evaluation prompt.
+Each custom criterion has:
 
-The criteria are prompt guidance. The current implementation does **not** calculate a deterministic weighted total from the configured weights, enforce that weights sum to 100, or guarantee that the model follows the rubric exactly. Review the returned assessment rather than treating the configured weights as a mathematical scoring contract.
+- `name`: non-empty trimmed criterion name;
+- `description`: optional guidance for the criterion (defaults to `""`);
+- `weight`: finite number from `0` to `100`, where all criteria weights in a non-empty rubric must sum to `100` (within `±1` tolerance, matching `PUT /api/events/:id/evaluation-criteria`).
 
-## 4. Queueing or rerunning screening
+If a custom rubric is missing, empty, or fails validation (for example, blank names, negative weights, or weights not summing to `100`), it is ignored and resolution falls through to the next tier. Unexpected database lookup errors while loading the round or event are propagated rather than triggering a fallback, so the screening queue records the failure and retries rather than evaluating with different criteria.
+
+When the AI evaluation service receives non-empty resolved criteria, it injects their names, descriptions, and exact weights into the evaluation prompt. Note that the criteria remain prompt guidance: the current implementation does **not** calculate a deterministic weighted total from the configured weights or guarantee that the model follows the rubric exactly.
+
+### Historical rubric snapshots and versioning
+
+Each completed evaluation stores an immutable `rubricSnapshot` on `aiAnalysis` containing:
+
+- `source`: `"round"`, `"event"`, or `"default"`;
+- `roundId`: resolved round ID when `source` is `"round"`, otherwise `null`;
+- `eventId`: event ID associated with the submission (or `null`);
+- `criteria`: deep-cloned array of `{ name, description, weight }` used during that run;
+- `version`: deterministic SHA-256 content hash computed from `{ source, roundId, criteria }`;
+- `resolvedAt`: timestamp when the rubric was resolved.
+
+Because `criteria` are copied as plain values inside `rubricSnapshot`, later edits to a round's `rubrics` or an event's `evaluationCriteria` never mutate previous snapshots. Legacy evaluation records created before snapshots were introduced continue to work without migration (`rubricSnapshot` and `screeningRunId` remain absent or `null`).
+
+## 4. Queueing, rerunning screening, and history preservation
 
 The following organizer/admin endpoints queue screening work. In each case, an organizer must own the event; an admin can manage any event.
 
@@ -87,7 +106,7 @@ The following organizer/admin endpoints queue screening work. In each case, an o
 | `POST /api/submissions/:id/re-screen` | Queue another screening run for one submission. |
 | `POST /api/submissions/event/:eventId/batch-screen` | Queue every submission for the event. |
 
-The single-submission routes first reset the status to `screening_pending`. If a previous AI analysis has a `screenedAt` value, the existing analysis is copied into `aiAnalysis.screeningHistory` before the new run is queued. Batch screening similarly resets each submission and queues it.
+When a submission already has a completed `aiAnalysis` (`screenedAt` is set), queueing a re-screen—via `/screen`, `/re-screen`, or `/batch-screen`—idempotently archives the previous `aiAnalysis` (including its `rubricSnapshot`, `screeningRunId`, scores, and `screenedAt`) into `aiAnalysis.screeningHistory` before the new run begins. If an active worker lease is already screening the submission (`status: "screening"`), `/screen` and `/re-screen` return `409 Conflict` (and `/batch-screen` skips it) so an in-progress evaluation is not clobbered. Accidental duplicate queue requests before the worker completes do not append duplicate history entries, and `ScreeningQueue` preserves `aiAnalysis.screeningHistory` when writing the new evaluation result. Re-screening after modifying a round or event rubric produces a new `rubricSnapshot` with a distinguishable `version` hash while keeping every prior historical result intact.
 
 These endpoints respond that screening has been queued. Check the submission again for completion; do not assume the response contains a finished AI result.
 
@@ -167,28 +186,71 @@ The current override route applies the role middleware but does not perform the 
 
 ## 8. Screening failures and recovery
 
-If file retrieval, text extraction, the AI request, or result parsing fails, the queue logs the error and attempts to set the submission back to `status: "submitted"`. It writes an `aiFeedback` message beginning with `AI Screening Failed:` followed by the error message.
+If file retrieval, text extraction, rubric/event database lookup, the AI request, or result parsing fails, the queue logs the error and compares the attempt count against `maxAttempts` (default `3`, configurable via `AI_SCREENING_MAX_ATTEMPTS`):
 
-The AI client explicitly handles common provider failures such as exhausted credits (HTTP 402), rate limits (HTTP 429), and request timeouts. Other errors can also reach the queue's failure handler. A failed item is no longer `screening_pending`, so the queue's pending-item scan will not automatically retry it.
+- **Retryable attempts (`attempts < maxAttempts`):** The queue returns the submission to `status: "screening_pending"` (`screeningStatus: "queued"`), records `screeningRetryAt` using exponential backoff (`retryBaseDelayMs * 2 ** (attempts - 1)`, default base `30` seconds via `AI_SCREENING_RETRY_BASE_DELAY_MS`), and writes an `aiFeedback` message noting the failed attempt and scheduled retry.
+- **Terminal failure (`attempts >= maxAttempts`):** The queue sets the submission back to `status: "submitted"` (`screeningStatus: "failed"`), clears `screeningRetryAt`, and writes an `aiFeedback` message beginning with `AI Screening Failed after <attempts> attempts:` followed by the error message. Once a submission reaches terminal failure, it is no longer `screening_pending`, so the queue's pending-item scan will not automatically retry it again without manual re-queueing.
 
-**Recovery steps:**
+The AI client explicitly handles common provider failures such as exhausted credits (HTTP 402), rate limits (HTTP 429), and request timeouts. Other errors (including unexpected database lookup failures while resolving round or event rubrics) can also reach the queue's failure handler.
+
+**Recovery steps for terminal failures:**
 
 1. Open the event submissions list and locate the affected submission.
-2. Check that `status` is `submitted` and that `aiFeedback` contains the screening failure message.
-3. Resolve the underlying issue where possible (for example, verify the stored deliverable is accessible or ask the service operator to check AI provider availability/credits).
+2. Check that `status` is `submitted` (`screeningStatus: "failed"`) and that `aiFeedback` contains the screening failure message.
+3. Resolve the underlying issue where possible (for example, verify the stored deliverable is accessible, check database connectivity, or ask the service operator to check AI provider availability/credits).
 4. An event organizer/admin can queue that submission again using `POST /api/submissions/:id/re-screen` (or `/screen`), or queue the event using `POST /api/submissions/event/:eventId/batch-screen`.
 5. Re-fetch the submission and confirm that it returns to `screened` with updated AI result fields.
 
-The guide does not promise automatic retry, a retry schedule, or guaranteed recovery. If the backend cannot save the failure state, inspect the server logs and database record with an administrator.
+Guaranteed recovery is not promised after retries are exhausted. If the backend cannot save the failure state, inspect the server logs and database record with an administrator.
 
-## 9. Related implementation
+## 9. Round-based scoring and progression
+
+When submissions belong to rounds, organizers and admins can configure automatic threshold-based progression per round via `POST /api/rounds/event/:eventId` or `PUT /api/rounds/:roundId`:
+
+| Field | Allowed values | Default | Purpose |
+| --- | --- | --- | --- |
+| `scoringMode` | `"elimination"` \| `"accumulative"` | `"elimination"` | Selects whether `advance` evaluates only the current round or the mean across applicable rounds up to the current round. |
+| `autoAdvanceThreshold` | Finite number from `0` to `100` (inclusive) | `75` | Minimum effective score required to qualify (`effectiveScore >= autoAdvanceThreshold`). |
+
+### Executing round advancement (`POST /api/rounds/:roundId/advance`)
+
+An event's organizer or an admin can run threshold progression for a round via:
+
+```http
+POST /api/rounds/:roundId/advance
+Authorization: Bearer <organizer-or-admin-token>
+```
+
+The endpoint enforces the following rules and safeguards:
+
+1. **Round status prerequisite (`409` otherwise):** The target round's `status` must be `"active"` or `"completed"`.
+2. **Incomplete AI screening blocking (`409`):** Before evaluating or modifying any submission, the planner checks all submissions in the target round—and, in `"accumulative"` mode, matching participant/registration submissions in non-cancelled prior rounds (`order < round.order`). If any relevant submission has `screeningStatus` in `["queued", "processing"]` or `status` in `["screening_pending", "screening"]`, the request fails with `409` and lists the blocking `submissionId` values in `errors`.
+3. **Manual status override preservation (`manualDecision`):** Submissions with `manualDecision.status` in `["shortlisted", "winner", "rejected"]` (set via `PUT /api/submissions/:id/status`) or `status: "winner"` are never overwritten by automatic progression. They are recorded with `outcome: "preserved_override"` and `manualOverridePreserved: true`.
+4. **Effective score resolution & override timestamp precedence:** For each submission, stale AI scores from incomplete or failed screenings are ignored. A completed AI score is eligible only when `screeningStatus === "completed"`, `aiProcessedAt` is valid, `aiScore` is finite in `0..100`, and `status` is not `"screening_pending"` or `"screening"`. When a valid `judgeOverrides` entry (`overriddenAt` valid and `finalScore` finite in `0..100`, taking the latest entry if multiple exist) and a valid AI score both exist, the manual override wins when `overriddenAt >= aiProcessedAt` (`scoreSource: "manual_override"`); otherwise the newer AI score wins (`scoreSource: "ai"`). A valid manual override can still supply an effective score even if AI screening failed or was not completed.
+5. **Elimination vs. accumulative scoring rules:**
+   - **`"elimination"` (default):** Evaluates each submission independently using its current-round effective score. Submissions without a valid effective score are recorded as `"skipped"` (and any prior auto-shortlist is reset to `status: "screened"`, `shortlistStatus: "pending"`).
+   - **`"accumulative"`:** Validates that non-cancelled rounds with `order <= round.order` have finite, unique `order` values (`409` otherwise), then looks up each participant's prior-round submission (matching by `registration` first, then `participant`) across non-cancelled rounds with `order < round.order`:
+     - *Prior-round rejections respected:* If a participant was rejected (`status === "rejected"` or `shortlistStatus === "rejected"`) in any applicable prior round and has no manual organizer authorization on the current submission, the submission is `"skipped"` (any prior auto-shortlist is reset to `"screened"` / `"pending"`).
+     - *Missing or unscored prior rounds skipped (not treated as `0`):* If a participant is missing a submission or valid effective score in any applicable prior round (or lacks a valid current-round score), the submission is `"skipped"` with `effectiveScore: null` rather than substituting `0`.
+     - *Mean & inclusive threshold:* Otherwise `effectiveScore` is the arithmetic mean across all applicable rounds (`scoreSource: "accumulative_mean"`).
+   - **Threshold comparison & ties:** Qualification uses an inclusive comparison (`effectiveScore >= autoAdvanceThreshold`). Exact ties at the threshold qualify (`outcome: "qualified"`, `status: "shortlisted"`, `shortlistStatus: "shortlisted"`); scores below the threshold are eliminated (`outcome: "eliminated"`, `status: "rejected"`, `shortlistStatus: "rejected"`). Whenever a previously shortlisted submission loses shortlist status, shortlist socket access is revoked best-effort.
+6. **Concurrency locking, renewable leases & atomic write guards (`409`):** Concurrent runs on the same round are blocked by an in-process lock set and a MongoDB `RoundAdvancement` claim document enforced by a unique partial index (`{ round: 1 }` where `status: "in_progress"`). Each claim stores a unique `leaseOwnerToken`, `leaseExpiresAt`, and `lastHeartbeatAt`, and periodically renews `leaseExpiresAt` while actively executing (`ROUND_ADVANCEMENT_LEASE_MS`, default `60000` ms). Stale claims are only recovered (transitioned to `"failed"` via an atomic conditional update matching both `leaseOwnerToken` and expiration) after `leaseExpiresAt` expires. Before mutating submissions and upon finalization, the worker verifies it still owns the active lease (`409` on lease loss), re-verifies round status/config, and guards `Submission.updateMany` against mid-flight re-screening or manual status overrides (`409` on mismatch).
+7. **Idempotent replay & `RoundAdvancement` audit persistence:** Each evaluation computes a deterministic SHA-256 `fingerprint` over the round configuration, applicable round IDs, and sorted canonical decisions. If the latest `"completed"` `RoundAdvancement` audit for the round already has the same `fingerprint` and the current plan requires zero submission updates (`updatedCount === 0`), the endpoint returns `200` with `idempotentReplay: true` and the stored audit summary/decisions without rewriting submissions or appending a duplicate completed audit record. Otherwise, submission updates are applied and the `RoundAdvancement` document is persisted with `status: "completed"`, `summary`, per-submission `decisions` (including per-round `roundScores`), `actor`, and `executedAt`.
+
+## 10. Related implementation
 
 This guide is based on the current implementation in:
 
 - `backend/routes/submissions.js` — submission, screening, shortlist, status, and override endpoints;
-- `backend/utils/screeningQueue.js` — background queue, processing states, and failure handling;
-- `backend/utils/aiService.js` — AI prompt, criteria injection, score mapping, and prompt-based shortlist;
-- `backend/models/Submission.js` — persisted status and evaluation fields;
+- `backend/routes/rounds.js` — event round CRUD, optional round `rubrics` configuration, and `POST /api/rounds/:roundId/advance` endpoint;
+- `backend/utils/rubricResolver.js` — deterministic round/event/default rubric resolution, criteria validation, and snapshot versioning;
+- `backend/utils/screeningHistory.js` — immutable, idempotent historical screening entry archiving;
+- `backend/utils/roundProgression.js` — effective score resolution, elimination/accumulative evaluation, and decision fingerprinting;
+- `backend/utils/screeningQueue.js` — background queue, processing states, history preservation, and failure handling;
+- `backend/utils/aiService.js` — AI prompt, resolved rubric injection, snapshot metadata, score mapping, and prompt-based shortlist;
+- `backend/models/Submission.js` — persisted status, snapshot, history, `manualDecision`, `judgeOverrides`, and evaluation fields;
+- `backend/models/Round.js` — round-level `rubrics`, `scoringMode`, and `autoAdvanceThreshold` configuration;
+- `backend/models/RoundAdvancement.js` — persisted advancement audit logs and in-progress concurrency lock;
 - `backend/models/Event.js` — event evaluation criteria and judge metadata.
 
 When these behaviors change, update this guide alongside the implementation.
