@@ -1253,7 +1253,7 @@ const RoundManager = ({ eventId, isOrganizer = false }) => {
             Structure your event into multiple phases (Online → Shortlist → Finals)
           </p>
         </div>
-        {!showForm && !loadFailed && (
+        {isOrganizer && !showForm && !loadFailed && (
           <button type="button" onClick={reload} disabled={loading || saving}
             className="text-xs text-slate-300 disabled:opacity-50">Refresh</button>
         )}
