@@ -16,12 +16,21 @@ import {
   ChevronUp,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
 } from "lucide-react";
 import StatusBadge from "../ui/StatusBadge";
+import RoundRubricEditor from "./RoundRubricEditor";
 import { RoundSettingsBadges, RoundSettingsFields } from "./RoundSettings";
 import { manageModalFocus } from "../ui/modalFocus";
 import { formatRoundDateInputs } from "../../utils/roundDateInputs";
 import { normalizeRoundSettings } from "../../utils/roundSettings";
+import {
+  calculateRoundRubricTotalWeight,
+  cloneRoundRubrics,
+  mapRoundRubricServerErrors,
+  serializeRoundRubricsPayload,
+  validateRoundRubrics,
+} from "../../utils/roundRubrics";
 import {
   SCORING_MODE_OPTIONS,
   getScoringModeOption,
@@ -399,6 +408,38 @@ const RoundCard = ({
         )}
       </div>
 
+      {Array.isArray(round.rubrics) && round.rubrics.length > 0 ? (
+        <div className="mb-4 rounded-xl border border-cyan-500/20 bg-cyan-500/5 p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 font-bold uppercase tracking-wider text-cyan-300">
+              <SlidersHorizontal className="h-3 w-3" />
+              Custom Rubric ({round.rubrics.length}{" "}
+              {round.rubrics.length === 1 ? "criterion" : "criteria"})
+            </span>
+            <span className="font-mono font-semibold text-emerald-300">
+              {calculateRoundRubricTotalWeight(round.rubrics)}% total
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {round.rubrics.map((criterion, idx) => (
+              <span
+                key={`${criterion.name}-${idx}`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-white/10 bg-slate-900/70 text-[11px] text-slate-200"
+              >
+                <span className="font-medium">{criterion.name}</span>
+                <span className="text-cyan-300 font-mono">{criterion.weight}%</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="mb-4">
+          <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-white/10 bg-white/[0.02] text-[10px] font-medium text-slate-400">
+            Rubric: Event / Default Fallback
+          </span>
+        </div>
+      )}
+
       {isOrganizer && (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -527,11 +568,19 @@ const roundFormValues = (round) => ({
   order: round.order ?? "",
   scoringMode: round.scoringMode || "elimination",
   autoAdvanceThreshold: round.autoAdvanceThreshold ?? 75,
+  rubrics: cloneRoundRubrics(round.rubrics || []),
   ...normalizeRoundSettings(round),
   ...formatRoundDateInputs(round),
 });
 
-const RoundForm = ({ initial, onSave, onCancel, saving }) => {
+const RoundForm = ({
+  initial,
+  onSave,
+  onCancel,
+  saving,
+  serverErrors = {},
+  onClearServerErrors,
+}) => {
   const idPrefix = useId();
   const fieldId = (name) => `${idPrefix}-${name}`;
 
@@ -550,10 +599,20 @@ const RoundForm = ({ initial, onSave, onCancel, saving }) => {
           status: "upcoming",
           scoringMode: "elimination",
           autoAdvanceThreshold: 75,
+          rubrics: [],
           ...normalizeRoundSettings(),
         }
   );
   const [fieldErrors, setFieldErrors] = useState({});
+  const [rubricErrors, setRubricErrors] = useState({});
+  const [hasSubmitted, setHasSubmitted] = useState(false);
+
+  useEffect(() => {
+    if (serverErrors && Object.keys(serverErrors).length > 0) {
+      setRubricErrors(serverErrors);
+      setHasSubmitted(true);
+    }
+  }, [serverErrors]);
 
   const handleChange = (e) => {
     const { name, value, type, checked } = e.target;
@@ -573,20 +632,47 @@ const RoundForm = ({ initial, onSave, onCancel, saving }) => {
     });
   };
 
+  const handleRubricsChange = (nextRubrics) => {
+    setForm((prev) => ({ ...prev, rubrics: nextRubrics }));
+    if (onClearServerErrors) onClearServerErrors();
+    if (hasSubmitted || Object.keys(rubricErrors).length > 0) {
+      const validation = validateRoundRubrics(nextRubrics);
+      setRubricErrors(validation.errorsByField);
+    }
+  };
+
   const handleSubmit = (e) => {
     e.preventDefault();
+    setHasSubmitted(true);
     const validation = validateRoundConfig(form, initial || {});
+    const rubricValidation = validateRoundRubrics(form.rubrics || []);
+    setRubricErrors(rubricValidation.errorsByField);
+
     if (!validation.valid) {
       setFieldErrors(validation.errors);
       toast.error(validation.firstError);
       return;
     }
     setFieldErrors({});
-    onSave(form, validation.resolvedDates);
+
+    if (!rubricValidation.valid) {
+      toast.error(
+        rubricValidation.fieldErrorsList[0]?.message ||
+          "Please fix the round rubric errors before saving."
+      );
+      return;
+    }
+
+    onSave(
+      {
+        ...form,
+        rubrics: serializeRoundRubricsPayload(form.rubrics || []),
+      },
+      validation.resolvedDates
+    );
   };
 
   const selectedModeOption = getScoringModeOption(form.scoringMode);
-
   return (
     <form
       onSubmit={handleSubmit}
@@ -924,6 +1010,13 @@ const RoundForm = ({ initial, onSave, onCancel, saving }) => {
         />
       </div>
 
+      <RoundRubricEditor
+        rubrics={form.rubrics}
+        onChange={handleRubricsChange}
+        errors={rubricErrors}
+        disabled={saving}
+      />
+
       <RoundSettingsFields values={form} onChange={handleChange} disabled={saving} />
 
       <div className="flex gap-3 pt-2">
@@ -954,6 +1047,7 @@ const RoundManager = ({ eventId, isOrganizer = false }) => {
   const [showForm, setShowForm] = useState(false);
   const [editingRound, setEditingRound] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [serverRubricErrors, setServerRubricErrors] = useState({});
 
   const [confirmRoundId, setConfirmRoundId] = useState(null);
   const [advancingRoundIds, setAdvancingRoundIds] = useState({});
@@ -990,7 +1084,17 @@ const RoundManager = ({ eventId, isOrganizer = false }) => {
       toast.error(validation.firstError);
       return;
     }
+    const rubricValidation = validateRoundRubrics(formData.rubrics || []);
+    if (!rubricValidation.valid) {
+      setServerRubricErrors(rubricValidation.errorsByField);
+      toast.error(
+        rubricValidation.fieldErrorsList[0]?.message ||
+          "Please fix the round rubric errors before saving."
+      );
+      return;
+    }
 
+    const serializedRubrics = serializeRoundRubricsPayload(formData.rubrics || []);
     const payload = {
       ...buildRoundPayload(
         formData,
@@ -1006,7 +1110,13 @@ const RoundManager = ({ eventId, isOrganizer = false }) => {
       for (const field of Object.keys(payload)) {
         if (formData[field] === initial[field]) delete payload[field];
       }
+      if (Array.isArray(editingRound.rubrics) || serializedRubrics.length > 0) {
+        payload.rubrics = serializedRubrics;
+      }
+    } else {
+      payload.rubrics = serializedRubrics;
     }
+    setServerRubricErrors({});
     setSaving(true);
     try {
       if (editingRound) {
@@ -1036,7 +1146,12 @@ const RoundManager = ({ eventId, isOrganizer = false }) => {
       }
       setShowForm(false);
       setEditingRound(null);
+      setServerRubricErrors({});
     } catch (err) {
+      const mappedErrors = mapRoundRubricServerErrors(err.response?.data);
+      if (Object.keys(mappedErrors).length > 0) {
+        setServerRubricErrors(mappedErrors);
+      }
       toast.error(err.response?.data?.message || "Failed to save round.");
     }
     setSaving(false);
@@ -1059,6 +1174,7 @@ const RoundManager = ({ eventId, isOrganizer = false }) => {
     if (!isOrganizer) return;
     setConfirmRoundId(null);
     setEditingRound(round);
+    setServerRubricErrors({});
     setShowForm(true);
   };
 
@@ -1146,6 +1262,7 @@ const RoundManager = ({ eventId, isOrganizer = false }) => {
             type="button"
             onClick={() => {
               setEditingRound(null);
+              setServerRubricErrors({});
               setShowForm(true);
             }}
             className="btn-primary px-4 py-2 text-xs font-bold flex items-center gap-1.5"
@@ -1164,8 +1281,11 @@ const RoundManager = ({ eventId, isOrganizer = false }) => {
           onCancel={() => {
             setShowForm(false);
             setEditingRound(null);
+            setServerRubricErrors({});
           }}
           saving={saving}
+          serverErrors={serverRubricErrors}
+          onClearServerErrors={() => setServerRubricErrors({})}
         />
       )}
 
