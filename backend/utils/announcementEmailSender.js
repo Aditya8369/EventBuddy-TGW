@@ -1,3 +1,6 @@
+const { randomUUID } = require("crypto");
+const Announcement = require("../models/Announcement");
+const Event = require("../models/Event");
 const emailService = require("./emailService");
 const { escapeHtml, escapeHtmlWithBreaks } = require("./emailSanitizer");
 
@@ -6,6 +9,31 @@ const MIN_ANNOUNCEMENT_EMAIL_CONCURRENCY = 1;
 const MAX_ANNOUNCEMENT_EMAIL_CONCURRENCY = 50;
 const MAX_LAST_ERROR_LENGTH = 500;
 const MAX_ERROR_SUMMARY_LENGTH = 2000;
+const DEFAULT_LEASE_DURATION_MS = 5 * 60 * 1000;
+const DEFAULT_SCAN_INTERVAL_MS = 30 * 1000;
+
+function positiveInteger(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function recalculateCounts(delivery) {
+  let queuedCount = 0;
+  let sentCount = 0;
+  let failedCount = 0;
+
+  for (const recipient of delivery.recipients || []) {
+    if (recipient.status === "sent") sentCount += 1;
+    else if (recipient.status === "failed") failedCount += 1;
+    else queuedCount += 1;
+  }
+
+  delivery.totalRecipients = (delivery.recipients || []).length;
+  delivery.queuedCount = queuedCount;
+  delivery.sentCount = sentCount;
+  delivery.failedCount = failedCount;
+  return delivery;
+}
 
 /**
  * Resolve a safe, bounded concurrency limit for announcement email delivery.
@@ -389,6 +417,18 @@ async function queueAnnouncementEmailDelivery({
     }
   };
 
+  if (typeof persist !== "function" && typeof sendMail !== "function") {
+    scheduleBackground(() => {
+      announcementEmailWorker.processNext().catch((backgroundError) => {
+        console.error(
+          "[Announcements] Unhandled announcement email worker error:",
+          sanitizeDeliveryError(backgroundError)
+        );
+      });
+    });
+    return queuedSnapshot;
+  }
+
   scheduleBackground(() => {
     runDelivery().catch((backgroundError) => {
       console.error(
@@ -401,14 +441,325 @@ async function queueAnnouncementEmailDelivery({
   return queuedSnapshot;
 }
 
+class AnnouncementEmailWorker {
+  constructor(options = {}) {
+    this.isProcessing = false;
+    this.autoDrain = options.autoDrain ?? true;
+    this.leaseDurationMs = positiveInteger(
+      options.leaseDurationMs ?? process.env.ANNOUNCEMENT_EMAIL_LEASE_MS,
+      DEFAULT_LEASE_DURATION_MS
+    );
+    this.scanIntervalMs = positiveInteger(
+      options.scanIntervalMs ?? process.env.ANNOUNCEMENT_EMAIL_SCAN_INTERVAL_MS,
+      DEFAULT_SCAN_INTERVAL_MS
+    );
+    this.sendMail =
+      typeof options.sendMail === "function"
+        ? options.sendMail
+        : (mailOptions) => emailService.sendMailHelper(mailOptions);
+    this.escapeHtml = options.escapeHtml || escapeHtml;
+    this.escapeHtmlWithBreaks =
+      options.escapeHtmlWithBreaks || escapeHtmlWithBreaks;
+    this.bootTimer = null;
+    this.scanTimer = null;
+
+    if (options.autoStart ?? process.env.NODE_ENV !== "test") {
+      this.start();
+    }
+  }
+
+  start() {
+    if (this.scanTimer) return;
+
+    this.bootTimer = setTimeout(() => {
+      console.log(
+        "[Announcements] Starting startup recovery scan for pending announcement emails..."
+      );
+      this.processNext();
+    }, 5000);
+    if (typeof this.bootTimer.unref === "function") {
+      this.bootTimer.unref();
+    }
+
+    this.scanTimer = setInterval(() => {
+      this.processNext();
+    }, this.scanIntervalMs);
+    if (typeof this.scanTimer.unref === "function") {
+      this.scanTimer.unref();
+    }
+  }
+
+  stop() {
+    if (this.bootTimer) clearTimeout(this.bootTimer);
+    if (this.scanTimer) clearInterval(this.scanTimer);
+    this.bootTimer = null;
+    this.scanTimer = null;
+  }
+
+  async claimNext(now = new Date()) {
+    const leaseToken = randomUUID();
+    const leaseUntil = new Date(now.getTime() + this.leaseDurationMs);
+
+    const announcement = await Announcement.findOneAndUpdate(
+      {
+        $or: [
+          { "emailDelivery.status": "queued" },
+          {
+            "emailDelivery.status": "sending",
+            $or: [
+              { "emailDelivery.processingLeaseUntil": { $lte: now } },
+              { "emailDelivery.processingLeaseUntil": null },
+              { "emailDelivery.processingLeaseUntil": { $exists: false } },
+            ],
+          },
+        ],
+      },
+      {
+        $set: {
+          "emailDelivery.status": "sending",
+          "emailDelivery.processingToken": leaseToken,
+          "emailDelivery.processingClaimedAt": now,
+          "emailDelivery.processingLeaseUntil": leaseUntil,
+        },
+      },
+      { sort: { createdAt: 1 }, returnDocument: "after" }
+    );
+
+    if (!announcement) return null;
+    return { announcement, leaseToken };
+  }
+
+  async persistFenced(announcementId, leaseToken, delivery, { finalize = false } = {}) {
+    const snapshot = snapshotDelivery(delivery);
+    const now = new Date();
+    const setFields = {
+      "emailDelivery.status": snapshot.status,
+      "emailDelivery.concurrencyLimit": snapshot.concurrencyLimit,
+      "emailDelivery.totalRecipients": snapshot.totalRecipients,
+      "emailDelivery.queuedCount": snapshot.queuedCount,
+      "emailDelivery.sentCount": snapshot.sentCount,
+      "emailDelivery.failedCount": snapshot.failedCount,
+      "emailDelivery.startedAt": snapshot.startedAt,
+      "emailDelivery.completedAt": snapshot.completedAt,
+      "emailDelivery.errorSummary": snapshot.errorSummary,
+      "emailDelivery.recipients": snapshot.recipients,
+      ...(finalize
+        ? {
+            "emailDelivery.processingToken": null,
+            "emailDelivery.processingClaimedAt": null,
+            "emailDelivery.processingLeaseUntil": null,
+          }
+        : {
+            "emailDelivery.processingClaimedAt": now,
+            "emailDelivery.processingLeaseUntil": new Date(
+              now.getTime() + this.leaseDurationMs
+            ),
+          }),
+    };
+
+    const result = await Announcement.updateOne(
+      {
+        _id: announcementId,
+        "emailDelivery.status": "sending",
+        "emailDelivery.processingToken": leaseToken,
+      },
+      { $set: setFields }
+    );
+
+    return !result || result.matchedCount !== 0;
+  }
+
+  async processClaimed(announcement, leaseToken) {
+    const existing = announcement.emailDelivery || {};
+    const recipients = (existing.recipients || []).map((recipient) => ({
+      email: recipient.email,
+      name: recipient.name || "Participant",
+      status: recipient.status || "queued",
+      lastError: recipient.lastError || "",
+      sentAt: recipient.sentAt ? new Date(recipient.sentAt) : null,
+    }));
+
+    const delivery = {
+      status: "sending",
+      concurrencyLimit: resolveAnnouncementEmailConcurrency(
+        existing.concurrencyLimit
+      ),
+      totalRecipients: recipients.length,
+      queuedCount: 0,
+      sentCount: 0,
+      failedCount: 0,
+      startedAt: existing.startedAt ? new Date(existing.startedAt) : new Date(),
+      completedAt: null,
+      errorSummary: existing.errorSummary || "",
+      recipients,
+    };
+    recalculateCounts(delivery);
+
+    let eventTitle = "";
+    if (announcement.event) {
+      const eventQuery = Event.findById(announcement.event);
+      const eventDoc =
+        eventQuery && typeof eventQuery.select === "function"
+          ? await eventQuery.select("title")
+          : await eventQuery;
+      eventTitle = eventDoc?.title ? String(eventDoc.title) : "";
+    }
+    const safeTitle =
+      announcement.title === undefined || announcement.title === null
+        ? ""
+        : String(announcement.title);
+    const safeBody =
+      announcement.body === undefined || announcement.body === null
+        ? ""
+        : String(announcement.body);
+    const safeEventTitle = this.escapeHtml(eventTitle);
+    const safeBodyHtml = this.escapeHtmlWithBreaks(safeBody);
+    const subject = `[${eventTitle}] ${safeTitle}`;
+
+    // Only deliver recipients still in "queued" state so recovered jobs never
+    // re-send emails that already succeeded or terminally failed before restart.
+    const pendingRecipients = delivery.recipients.filter(
+      (recipient) => recipient.status === "queued"
+    );
+
+    let leaseLost = false;
+    let persistChain = Promise.resolve();
+    const queuePersist = (options = {}) => {
+      if (leaseLost) return persistChain;
+      persistChain = persistChain.then(async () => {
+        if (leaseLost) return;
+        try {
+          const stillOwned = await this.persistFenced(
+            announcement._id,
+            leaseToken,
+            delivery,
+            options
+          );
+          if (!stillOwned) {
+            leaseLost = true;
+          }
+        } catch (persistError) {
+          console.error(
+            "[Announcements] Failed to persist recovered announcement email delivery:",
+            sanitizeDeliveryError(persistError)
+          );
+        }
+      });
+      return persistChain;
+    };
+
+    if (pendingRecipients.length > 0) {
+      await queuePersist();
+      await runWithConcurrency(
+        pendingRecipients,
+        delivery.concurrencyLimit,
+        async (recipient) => {
+          if (leaseLost) return;
+          try {
+            await this.sendMail({
+              to: recipient.email,
+              subject,
+              text: `Hello ${recipient.name},\n\n${safeBody}\n\n— ${eventTitle} Organizer Team`,
+              html: `<p>Hello <strong>${this.escapeHtml(
+                recipient.name
+              )}</strong>,</p><p>${safeBodyHtml}</p><p>— <em>${safeEventTitle} Organizer Team</em></p>`,
+            });
+            recipient.status = "sent";
+            recipient.lastError = "";
+            recipient.sentAt = new Date();
+          } catch (deliveryError) {
+            recipient.status = "failed";
+            recipient.sentAt = null;
+            recipient.lastError = sanitizeDeliveryError(deliveryError);
+          } finally {
+            recalculateCounts(delivery);
+            queuePersist();
+          }
+        }
+      );
+      await persistChain;
+    }
+
+    if (leaseLost) {
+      return { recovered: false, reason: "lease_lost" };
+    }
+
+    recalculateCounts(delivery);
+    if (delivery.failedCount === 0) {
+      delivery.status = "completed";
+    } else if (delivery.sentCount > 0) {
+      delivery.status = "partial_failure";
+    } else {
+      delivery.status = "failed";
+    }
+    delivery.completedAt = new Date();
+    delivery.errorSummary = buildErrorSummary(delivery);
+
+    await queuePersist({ finalize: true });
+    await persistChain;
+
+    return {
+      recovered: true,
+      status: delivery.status,
+      sentCount: delivery.sentCount,
+      failedCount: delivery.failedCount,
+      queuedCount: delivery.queuedCount,
+    };
+  }
+
+  async processNext(now = new Date()) {
+    if (this.isProcessing) return { claimed: false, reason: "busy" };
+
+    this.isProcessing = true;
+    let claimed = false;
+
+    try {
+      const job = await this.claimNext(now);
+      if (!job) return { claimed: false };
+
+      claimed = true;
+      const result = await this.processClaimed(job.announcement, job.leaseToken);
+      return { claimed: true, ...result };
+    } catch (err) {
+      console.error(
+        "[Announcements] Announcement email recovery worker error:",
+        sanitizeDeliveryError(err)
+      );
+      return { claimed, error: sanitizeDeliveryError(err) };
+    } finally {
+      this.isProcessing = false;
+      if (claimed && this.autoDrain) {
+        const scheduleNext =
+          typeof setImmediate === "function"
+            ? setImmediate
+            : (fn) => setTimeout(fn, 0);
+        scheduleNext(() => {
+          this.processNext().catch((err) => {
+            console.error(
+              "[Announcements] Announcement email drain error:",
+              sanitizeDeliveryError(err)
+            );
+          });
+        });
+      }
+    }
+  }
+}
+
+const announcementEmailWorker = new AnnouncementEmailWorker();
+
 module.exports = {
   DEFAULT_ANNOUNCEMENT_EMAIL_CONCURRENCY,
   MIN_ANNOUNCEMENT_EMAIL_CONCURRENCY,
   MAX_ANNOUNCEMENT_EMAIL_CONCURRENCY,
   MAX_LAST_ERROR_LENGTH,
+  DEFAULT_LEASE_DURATION_MS,
+  DEFAULT_SCAN_INTERVAL_MS,
   resolveAnnouncementEmailConcurrency,
   runWithConcurrency,
   normalizeAnnouncementRecipients,
   sanitizeDeliveryError,
   queueAnnouncementEmailDelivery,
+  AnnouncementEmailWorker,
+  announcementEmailWorker,
 };

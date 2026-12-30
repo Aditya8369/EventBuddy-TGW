@@ -23,6 +23,7 @@ const {
   runWithConcurrency,
   sanitizeDeliveryError,
   queueAnnouncementEmailDelivery,
+  AnnouncementEmailWorker,
 } = require("../utils/announcementEmailSender");
 const announcementsRouter = require("../routes/announcements");
 
@@ -381,6 +382,8 @@ describe("Announcement email delivery route integration", () => {
 
   let originalEventFindById;
   let originalAnnouncementCreate;
+  let originalAnnouncementFindOneAndUpdate;
+  let originalAnnouncementUpdateOne;
   let originalRegistrationFind;
   let originalSendMailHelper;
   let originalUserFindById;
@@ -393,6 +396,8 @@ describe("Announcement email delivery route integration", () => {
     require("../socket");
     originalEventFindById = Event.findById;
     originalAnnouncementCreate = Announcement.create;
+    originalAnnouncementFindOneAndUpdate = Announcement.findOneAndUpdate;
+    originalAnnouncementUpdateOne = Announcement.updateOne;
     originalRegistrationFind = Registration.find;
     originalSendMailHelper = emailService.sendMailHelper;
     originalUserFindById = User.findById;
@@ -402,6 +407,8 @@ describe("Announcement email delivery route integration", () => {
   afterEach(() => {
     Event.findById = originalEventFindById;
     Announcement.create = originalAnnouncementCreate;
+    Announcement.findOneAndUpdate = originalAnnouncementFindOneAndUpdate;
+    Announcement.updateOne = originalAnnouncementUpdateOne;
     Registration.find = originalRegistrationFind;
     emailService.sendMailHelper = originalSendMailHelper;
     User.findById = originalUserFindById;
@@ -421,11 +428,26 @@ describe("Announcement email delivery route integration", () => {
     const eventId = new mongoose.Types.ObjectId();
     const organizerId = new mongoose.Types.ObjectId();
     const savedSnapshots = [];
+    let createdDoc = null;
     let releaseSends;
     const sendGate = new Promise((resolve) => {
       releaseSends = resolve;
     });
     let sendCalls = 0;
+
+    const applyDotSet = (target, setObj) => {
+      for (const [path, value] of Object.entries(setObj || {})) {
+        const parts = path.split(".");
+        let cursor = target;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          if (!cursor[parts[i]] || typeof cursor[parts[i]] !== "object") {
+            cursor[parts[i]] = {};
+          }
+          cursor = cursor[parts[i]];
+        }
+        cursor[parts[parts.length - 1]] = value;
+      }
+    };
 
     Event.findById = async () => ({
       _id: eventId,
@@ -433,6 +455,27 @@ describe("Announcement email delivery route integration", () => {
       organizer: organizerId,
       status: "published",
     });
+    Announcement.findOneAndUpdate = async (_filter, update) => {
+      if (!createdDoc || createdDoc.emailDelivery?.status !== "queued") {
+        return null;
+      }
+      applyDotSet(createdDoc, update.$set);
+      savedSnapshots.push(JSON.parse(JSON.stringify(createdDoc.emailDelivery)));
+      return createdDoc;
+    };
+    Announcement.updateOne = async (filter, update) => {
+      if (
+        !createdDoc ||
+        String(createdDoc._id) !== String(filter._id) ||
+        createdDoc.emailDelivery?.processingToken !==
+          filter["emailDelivery.processingToken"]
+      ) {
+        return { matchedCount: 0, modifiedCount: 0 };
+      }
+      applyDotSet(createdDoc, update.$set);
+      savedSnapshots.push(JSON.parse(JSON.stringify(createdDoc.emailDelivery)));
+      return { matchedCount: 1, modifiedCount: 1 };
+    };
     Announcement.create = async (payload) => {
       const doc = {
         _id: new mongoose.Types.ObjectId(),
@@ -445,6 +488,7 @@ describe("Announcement email delivery route integration", () => {
           return this;
         },
       };
+      createdDoc = doc;
       return doc;
     };
     Registration.find = () => ({
@@ -668,3 +712,237 @@ describe("Announcement email delivery route integration", () => {
     }
   });
 });
+
+describe("AnnouncementEmailWorker durable recovery", () => {
+  const originalFindOneAndUpdate = Announcement.findOneAndUpdate;
+  const originalUpdateOne = Announcement.updateOne;
+  const originalEventFindById = Event.findById;
+
+  function getNested(obj, path) {
+    return path.split(".").reduce((acc, part) => (acc == null ? undefined : acc[part]), obj);
+  }
+
+  function setNested(obj, path, value) {
+    const parts = path.split(".");
+    let target = obj;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      if (!target[parts[i]] || typeof target[parts[i]] !== "object") {
+        target[parts[i]] = {};
+      }
+      target = target[parts[i]];
+    }
+    target[parts[parts.length - 1]] = value;
+  }
+
+  function matchesFilter(doc, filter) {
+    return Object.entries(filter).every(([key, expected]) => {
+      if (key === "$or") return expected.some((clause) => matchesFilter(doc, clause));
+      if (key === "$and") return expected.every((clause) => matchesFilter(doc, clause));
+      const actual = getNested(doc, key);
+      if (expected && typeof expected === "object" && !(expected instanceof Date)) {
+        return Object.entries(expected).every(([op, val]) => {
+          if (op === "$lte") return actual != null && new Date(actual).getTime() <= new Date(val).getTime();
+          if (op === "$exists") return (actual !== undefined) === val;
+          return false;
+        });
+      }
+      if (expected === null) return actual == null;
+      return String(actual) === String(expected);
+    });
+  }
+
+  afterEach(() => {
+    Announcement.findOneAndUpdate = originalFindOneAndUpdate;
+    Announcement.updateOne = originalUpdateOne;
+    Event.findById = originalEventFindById;
+  });
+
+  test("resumes queued announcement emails after restart", async () => {
+    const docs = [
+      {
+        _id: "ann-queued-1",
+        event: "evt-1",
+        title: "Doors Open",
+        body: "Welcome everyone!",
+        createdAt: new Date("2026-12-28T10:00:00Z"),
+        emailDelivery: {
+          status: "queued",
+          concurrencyLimit: 2,
+          totalRecipients: 2,
+          queuedCount: 2,
+          sentCount: 0,
+          failedCount: 0,
+          startedAt: null,
+          completedAt: null,
+          errorSummary: "",
+          processingToken: null,
+          processingClaimedAt: null,
+          processingLeaseUntil: null,
+          recipients: [
+            { email: "a@example.com", name: "Alice", status: "queued", lastError: "", sentAt: null },
+            { email: "b@example.com", name: "Bob", status: "queued", lastError: "", sentAt: null },
+          ],
+        },
+      },
+    ];
+
+    Announcement.findOneAndUpdate = async (filter, update) => {
+      const doc = docs.find((d) => matchesFilter(d, filter));
+      if (!doc) return null;
+      for (const [k, v] of Object.entries(update.$set || {})) setNested(doc, k, v);
+      return doc;
+    };
+    Announcement.updateOne = async (filter, update) => {
+      const doc = docs.find((d) => matchesFilter(d, filter));
+      if (!doc) return { matchedCount: 0, modifiedCount: 0 };
+      for (const [k, v] of Object.entries(update.$set || {})) setNested(doc, k, v);
+      return { matchedCount: 1, modifiedCount: 1 };
+    };
+    Event.findById = () => ({ select: async () => ({ _id: "evt-1", title: "Winter Hack" }) });
+
+    const sentTo = [];
+    const worker = new AnnouncementEmailWorker({
+      autoStart: false,
+      autoDrain: false,
+      sendMail: async (mail) => {
+        sentTo.push(mail.to);
+      },
+    });
+
+    const result = await worker.processNext(new Date("2026-12-28T10:05:00Z"));
+    assert.equal(result.claimed, true);
+    assert.equal(result.recovered, true);
+    assert.equal(result.status, "completed");
+    assert.deepEqual(sentTo.sort(), ["a@example.com", "b@example.com"]);
+    assert.equal(docs[0].emailDelivery.status, "completed");
+    assert.equal(docs[0].emailDelivery.sentCount, 2);
+    assert.equal(docs[0].emailDelivery.queuedCount, 0);
+    assert.equal(docs[0].emailDelivery.processingToken, null);
+    assert.equal(docs[0].emailDelivery.processingLeaseUntil, null);
+  });
+
+  test("reclaims expired sending lease without re-sending already settled recipients", async () => {
+    const now = new Date("2026-12-28T12:00:00Z");
+    const docs = [
+      {
+        _id: "ann-stale-1",
+        event: "evt-1",
+        title: "Schedule Update",
+        body: "Starts at 2 PM",
+        createdAt: new Date("2026-12-28T11:00:00Z"),
+        emailDelivery: {
+          status: "sending",
+          concurrencyLimit: 2,
+          totalRecipients: 3,
+          queuedCount: 1,
+          sentCount: 1,
+          failedCount: 1,
+          startedAt: new Date("2026-12-28T11:00:05Z"),
+          completedAt: null,
+          errorSummary: "",
+          processingToken: "crashed-worker-token",
+          processingClaimedAt: new Date("2026-12-28T11:00:05Z"),
+          processingLeaseUntil: new Date("2026-12-28T11:05:05Z"),
+          recipients: [
+            { email: "already@example.com", name: "Already", status: "sent", lastError: "", sentAt: new Date("2026-12-28T11:00:10Z") },
+            { email: "failed@example.com", name: "Failed", status: "failed", lastError: "SMTP 550", sentAt: null },
+            { email: "remaining@example.com", name: "Remaining", status: "queued", lastError: "", sentAt: null },
+          ],
+        },
+      },
+    ];
+
+    Announcement.findOneAndUpdate = async (filter, update) => {
+      const doc = docs.find((d) => matchesFilter(d, filter));
+      if (!doc) return null;
+      for (const [k, v] of Object.entries(update.$set || {})) setNested(doc, k, v);
+      return doc;
+    };
+    Announcement.updateOne = async (filter, update) => {
+      const doc = docs.find((d) => matchesFilter(d, filter));
+      if (!doc) return { matchedCount: 0, modifiedCount: 0 };
+      for (const [k, v] of Object.entries(update.$set || {})) setNested(doc, k, v);
+      return { matchedCount: 1, modifiedCount: 1 };
+    };
+    Event.findById = () => ({ select: async () => ({ _id: "evt-1", title: "Winter Hack" }) });
+
+    const sentTo = [];
+    const worker = new AnnouncementEmailWorker({
+      autoStart: false,
+      autoDrain: false,
+      sendMail: async (mail) => {
+        sentTo.push(mail.to);
+      },
+    });
+
+    const result = await worker.processNext(now);
+    assert.equal(result.claimed, true);
+    assert.equal(result.status, "partial_failure");
+    assert.deepEqual(sentTo, ["remaining@example.com"]);
+    assert.equal(docs[0].emailDelivery.sentCount, 2);
+    assert.equal(docs[0].emailDelivery.failedCount, 1);
+    assert.equal(docs[0].emailDelivery.queuedCount, 0);
+    assert.equal(docs[0].emailDelivery.processingToken, null);
+  });
+
+  test("does not reclaim an active sending lease and fences stale worker writes", async () => {
+    const now = new Date("2026-12-28T12:00:00Z");
+    const doc = {
+      _id: "ann-active-1",
+      event: "evt-1",
+      title: "Active Job",
+      body: "Body",
+      createdAt: new Date("2026-12-28T11:59:00Z"),
+      emailDelivery: {
+        status: "sending",
+        concurrencyLimit: 2,
+        totalRecipients: 1,
+        queuedCount: 1,
+        sentCount: 0,
+        failedCount: 0,
+        startedAt: now,
+        completedAt: null,
+        errorSummary: "",
+        processingToken: "owner-token",
+        processingClaimedAt: now,
+        processingLeaseUntil: new Date(now.getTime() + 60_000),
+        recipients: [
+          { email: "one@example.com", name: "One", status: "queued", lastError: "", sentAt: null },
+        ],
+      },
+    };
+    const docs = [doc];
+
+    Announcement.findOneAndUpdate = async (filter, update) => {
+      const match = docs.find((d) => matchesFilter(d, filter));
+      if (!match) return null;
+      for (const [k, v] of Object.entries(update.$set || {})) setNested(match, k, v);
+      return match;
+    };
+    Announcement.updateOne = async (filter, update) => {
+      const match = docs.find((d) => matchesFilter(d, filter));
+      if (!match) return { matchedCount: 0, modifiedCount: 0 };
+      for (const [k, v] of Object.entries(update.$set || {})) setNested(match, k, v);
+      return { matchedCount: 1, modifiedCount: 1 };
+    };
+    Event.findById = () => ({ select: async () => ({ _id: "evt-1", title: "Winter Hack" }) });
+
+    const worker = new AnnouncementEmailWorker({
+      autoStart: false,
+      autoDrain: false,
+      sendMail: async () => {},
+    });
+
+    const skipped = await worker.processNext(now);
+    assert.equal(skipped.claimed, false);
+    assert.equal(doc.emailDelivery.processingToken, "owner-token");
+
+    // Stale worker with wrong token cannot overwrite the active owner's state
+    const staleResult = await worker.processClaimed(doc, "stale-token");
+    assert.equal(staleResult.recovered, false);
+    assert.equal(staleResult.reason, "lease_lost");
+    assert.equal(doc.emailDelivery.processingToken, "owner-token");
+    assert.equal(doc.emailDelivery.status, "sending");
+  });
+});
+

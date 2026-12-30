@@ -76,6 +76,19 @@ const announcementEmailDeliverySchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    processingToken: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    processingClaimedAt: {
+      type: Date,
+      default: null,
+    },
+    processingLeaseUntil: {
+      type: Date,
+      default: null,
+    },
     recipients: {
       type: [announcementEmailRecipientSchema],
       default: [],
@@ -132,5 +145,11 @@ const announcementSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+// Efficient recovery scans for queued and expired-lease announcement emails.
+announcementSchema.index({
+  "emailDelivery.status": 1,
+  "emailDelivery.processingLeaseUntil": 1,
+});
 
 module.exports = mongoose.model("Announcement", announcementSchema);
