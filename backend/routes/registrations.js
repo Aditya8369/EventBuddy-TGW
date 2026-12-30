@@ -850,7 +850,7 @@ router.delete(
 );
 
 // @route   GET /api/registrations/event/:eventId/waitlist
-// @desc    Get the FIFO waitlist for an event (Organizer only)
+// @desc    Get one page of the FIFO waitlist for an event (Organizer only)
 router.get(
   "/event/:eventId/waitlist",
   protect,
@@ -869,21 +869,44 @@ router.get(
         return next(new AppError("Not authorized to view the waitlist for this event.", 403));
       }
 
-      const waitlist = await Registration.find({
-        event: event._id,
-        status: "waitlisted",
-      })
-        .populate("participant", "name email phone avatar")
-        .sort({ waitlistedAt: 1, registeredAt: 1, _id: 1 });
+      const pageParam = parsePaginationParam(req.query.page, "Page", { defaultValue: 1 });
+      if (pageParam.error) return next(new AppError(pageParam.error, 400));
+
+      const limitParam = parsePaginationParam(req.query.limit, "Limit", {
+        defaultValue: DEFAULT_REGISTRATIONS_PAGE_SIZE,
+        max: MAX_REGISTRATIONS_PAGE_SIZE,
+      });
+      if (limitParam.error) return next(new AppError(limitParam.error, 400));
+
+      const page = pageParam.value;
+      const limit = limitParam.value;
+      const skip = (page - 1) * limit;
+      const filter = { event: event._id, status: "waitlisted" };
+
+      const totalCount = await Registration.countDocuments(filter);
+      const totalPages = Math.ceil(totalCount / limit);
+      // A page past the end is empty without a query, so the offset stays within the queue.
+      const waitlist = page > totalPages
+        ? []
+        : await Registration.find(filter)
+            .populate("participant", "name email phone avatar")
+            .sort({ waitlistedAt: 1, registeredAt: 1, _id: 1 })
+            .skip(skip)
+            .limit(limit);
 
       res.status(200).json({
         success: true,
-        count: waitlist.length,
+        count: totalCount, // the whole queue, as before pagination
         waitlist: waitlist.map((registration, index) => ({
           ...registration.toObject(),
-          queuePosition: index + 1,
+          queuePosition: skip + index + 1,
           seatsRequired: getRegistrationSeatCount(registration),
         })),
+        totalCount,
+        totalPages,
+        currentPage: page,
+        limit,
+        hasMore: page < totalPages,
       });
     } catch (err) {
       next(err);
