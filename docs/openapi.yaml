@@ -4235,13 +4235,13 @@
     "/registrations/event/{eventId}/waitlist": {
       "get": {
         "summary": "List the FIFO waitlist for an event",
-        "description": "Requires a verified administrator or the verified organizer who owns the event. Entries are ordered by waitlist timestamp, then registration timestamp, then registration ID.",
+        "description": "Requires a verified administrator or the verified organizer who owns the event. Entries are ordered by waitlist timestamp, then registration timestamp, then registration ID. Use `page` and `limit` to read further pages; the order and the queue positions continue across pages.",
         "tags": [
           "event"
         ],
         "responses": {
           "200": {
-            "description": "Returns the waitlist and total number of waitlisted registrations.",
+            "description": "Returns one page of the waitlist and the total number of waitlisted registrations.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4249,7 +4249,12 @@
                   "required": [
                     "success",
                     "count",
-                    "waitlist"
+                    "waitlist",
+                    "totalCount",
+                    "totalPages",
+                    "currentPage",
+                    "limit",
+                    "hasMore"
                   ],
                   "properties": {
                     "success": {
@@ -4260,7 +4265,8 @@
                     },
                     "count": {
                       "type": "integer",
-                      "minimum": 0
+                      "minimum": 0,
+                      "description": "Total number of waitlisted registrations, same as `totalCount`. Not the number of entries on this page."
                     },
                     "waitlist": {
                       "type": "array",
@@ -4326,7 +4332,7 @@
                           "queuePosition": {
                             "type": "integer",
                             "minimum": 1,
-                            "description": "One-based position in the FIFO waitlist."
+                            "description": "One-based position in the whole FIFO waitlist, not only on this page."
                           },
                           "seatsRequired": {
                             "type": "integer",
@@ -4335,6 +4341,27 @@
                           }
                         }
                       }
+                    },
+                    "totalCount": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "totalPages": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "currentPage": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 50
+                    },
+                    "hasMore": {
+                      "type": "boolean",
+                      "description": "Whether another page follows this one."
                     }
                   }
                 }
@@ -4342,7 +4369,7 @@
             }
           },
           "400": {
-            "description": "Invalid event ID.",
+            "description": "Invalid event ID, page or limit.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4407,6 +4434,29 @@
               "pattern": "^[0-9a-fA-F]{24}$"
             },
             "description": "MongoDB event ID."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "description": "Page number (positive integer). Invalid values return 400. A page past the end returns an empty waitlist.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size (positive integer, maximum 50). Invalid or larger values return 400.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 10
+            }
           }
         ]
       }
