@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useContext } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import api from "../services/api";
+import { AuthContext } from "../context/AuthContext";
 import { toast } from "react-hot-toast";
 import {
   Calendar, MapPin, Link as LinkIcon, Users, ArrowLeft, Tag,
@@ -8,15 +9,25 @@ import {
   Award, Eye, Filter, Sparkles, AlertCircle, RefreshCw, Settings
 } from "lucide-react";
 import EvaluationRubricEditor from "../components/features/EvaluationRubricEditor";
+import StatusBadge from "../components/ui/StatusBadge";
 import RoundManager from "../components/features/RoundManager";
+import { canManageEvent } from "../utils/eventPermissions";
 import { formatEventDateInputs, resolveEventDateInputs } from "../utils/eventDateInputs";
 
+import SubmissionFilterSelect from "../components/features/SubmissionFilterSelect";
 import SubmissionLoadMore from "../components/features/SubmissionLoadMore";
-import { mergeSubmissionPage, SUBMISSION_PAGE_SIZE } from "../utils/submissionPages.js";
+import { keepExistingFilter, submissionPageParams } from "../utils/submissionFilters.js";
+import { mergeSubmissionPage } from "../utils/submissionPages.js";
+
+const screeningStates = ["screening_pending", "screening", "screened"];
+const submissionFilters = [
+  "all", "submitted", ...screeningStates, "under_review", "shortlisted", "rejected", "winner",
+];
 
 const EventEdit = () => {
   const { id } = useParams();
   const navigate = useNavigate();
+  const { user } = useContext(AuthContext);
 
   // Tab State
   const [activeTab, setActiveTab] = useState("settings"); // "settings" | "submissions"
@@ -28,6 +39,7 @@ const EventEdit = () => {
 
   // Event Details State
   const savedEvent = useRef({});
+  const [organizer, setOrganizer] = useState(null);
   const [formData, setFormData] = useState({
     title: "",
     description: "",
@@ -44,7 +56,7 @@ const EventEdit = () => {
     visibility: "public",
     allowSolo: true,
     allowTeam: true,
-    minTeamSize: 2,
+    minTeamSize: 1,
     maxTeamSize: 4
   });
 
@@ -62,6 +74,11 @@ const EventEdit = () => {
   const [pagination, setPagination] = useState({ currentPage: 0, totalPages: 0, totalCount: 0 });
   const submissionRequest = useRef(0);
   const [submissionFilter, setSubmissionFilter] = useState("all");
+  const [rounds, setRounds] = useState([]);
+  const [roundsChecked, setRoundsChecked] = useState(false);
+  const [trackFilter, setTrackFilter] = useState("");
+  const [roundFilter, setRoundFilter] = useState("");
+  const [submissionsReload, setSubmissionsReload] = useState(0);
 
   // Shortlisting & Screening State
   const [shortlistPrompt, setShortlistPrompt] = useState("");
@@ -78,6 +95,7 @@ const EventEdit = () => {
       if (eventRes.data && eventRes.data.success) {
         const ev = eventRes.data.event;
         savedEvent.current = ev;
+        setOrganizer(ev.organizer);
 
         setFormData({
           title: ev.title || "",
@@ -91,7 +109,7 @@ const EventEdit = () => {
           visibility: ev.visibility || "public",
           allowSolo: ev.allowSolo !== undefined ? ev.allowSolo : true,
           allowTeam: ev.allowTeam !== undefined ? ev.allowTeam : true,
-          minTeamSize: ev.minTeamSize !== undefined ? ev.minTeamSize : 2,
+          minTeamSize: ev.minTeamSize !== undefined ? ev.minTeamSize : 1,
           maxTeamSize: ev.maxTeamSize !== undefined ? ev.maxTeamSize : 4,
           evaluationCriteria: ev.evaluationCriteria || []
         });
@@ -114,7 +132,9 @@ const EventEdit = () => {
     const request = ++submissionRequest.current;
     try {
       setSubmissionsLoading(true);
-      const { data } = await api.get(`/submissions/event/${id}`, { params: { page, limit: SUBMISSION_PAGE_SIZE } });
+      const { data } = await api.get(`/submissions/event/${id}`, {
+        params: submissionPageParams(page, { trackId: trackFilter, roundId: roundFilter })
+      });
       if (request !== submissionRequest.current) return;
       const rows = mergeSubmissionPage(page === 1 ? [] : submissions, data);
       setSubmissions(rows);
@@ -130,14 +150,36 @@ const EventEdit = () => {
     fetchEventAndTracks();
   }, [id]);
 
+  // Rounds are managed in another tab, so read them again whenever this one opens.
+  useEffect(() => {
+    if (activeTab !== "submissions") return;
+    let active = true;
+    const fetchRounds = async () => {
+      try {
+        const { data } = await api.get(`/rounds/event/${id}`);
+        if (active && data?.success) {
+          setRounds(data.rounds);
+          setRoundFilter((current) => keepExistingFilter(current, data.rounds));
+        }
+      } catch (_) {}
+      if (active) setRoundsChecked(true);
+    };
+    fetchRounds();
+    return () => { active = false; setRoundsChecked(false); };
+  }, [activeTab, id]);
+
+  // A round picked on an earlier visit may be deleted by now, so it waits for the new list.
+  const filtersReady = !roundFilter || roundsChecked;
+
   useEffect(() => {
     if (activeTab === "submissions") {
       setSubmissions([]);
       setPagination({ currentPage: 0, totalPages: 0, totalCount: 0 });
-      fetchSubmissions();
+      if (filtersReady) fetchSubmissions();
+      else setSubmissionsLoading(true);
     }
     return () => { submissionRequest.current++; };
-  }, [activeTab, id]);
+  }, [activeTab, id, trackFilter, roundFilter, filtersReady, submissionsReload]);
 
   const handleChange = (e) => {
     const { name, value, type, checked } = e.target;
@@ -198,7 +240,7 @@ const EventEdit = () => {
         ...formData,
         ...Object.fromEntries(Object.entries(eventDates).map(([field, date]) => [field, date?.toISOString() ?? null])),
         maxParticipants: formData.maxParticipants ? parseInt(formData.maxParticipants) : null,
-        minTeamSize: formData.allowTeam ? parseInt(formData.minTeamSize) : 2,
+        minTeamSize: formData.allowTeam ? parseInt(formData.minTeamSize) : 1,
         maxTeamSize: formData.allowTeam ? parseInt(formData.maxTeamSize) : 4,
       };
 
@@ -247,6 +289,7 @@ const EventEdit = () => {
       if (res.data && res.data.success) {
         toast.success("Track deleted successfully!");
         setTracks((prev) => prev.filter((t) => t._id !== trackId));
+        setTrackFilter((current) => (current === trackId ? "" : current));
       }
     } catch (err) {
       toast.error(err.response?.data?.message || "Failed to remove track.");
@@ -309,8 +352,11 @@ const EventEdit = () => {
       const res = await api.post(`/submissions/${subId}/re-screen`);
       if (res.data && res.data.success) {
         toast.success("AI screening analysis complete!");
+        // The response holds plain IDs, so keep the names that were loaded with the row.
         setSubmissions((prev) =>
-          prev.map((s) => (s._id === subId ? res.data.submission : s))
+          prev.map((s) => (s._id === subId
+            ? { ...res.data.submission, participant: s.participant, track: s.track, round: s.round }
+            : s))
         );
       }
     } catch (err) {
@@ -340,8 +386,9 @@ const EventEdit = () => {
         toast.success(`AI shortlisting completed! Matched ${res.data.matchedCount} deliverables.`);
         setShortlistRationale(res.data.rationale);
         
-        // Refresh to show updated statuses if autoMark was enabled
-        fetchSubmissions();
+        // Refresh to show updated statuses if autoMark was enabled. The effect does it,
+        // because the filters may have changed while this request was running.
+        setSubmissionsReload((count) => count + 1);
       }
     } catch (err) {
       toast.error(err.response?.data?.message || "Failed to run AI shortlisting query.");
@@ -355,17 +402,6 @@ const EventEdit = () => {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  };
-
-  const statusBadgeColor = (status) => {
-    const map = {
-      submitted: "bg-blue-500/20 text-blue-400 border-blue-500/30",
-      under_review: "bg-yellow-500/20 text-yellow-400 border-yellow-500/30",
-      shortlisted: "bg-emerald-500/20 text-emerald-400 border-emerald-500/30",
-      rejected: "bg-red-500/20 text-red-400 border-red-500/30",
-      winner: "bg-amber-500/20 text-amber-300 border-amber-500/30",
-    };
-    return map[status] || "bg-slate-500/20 text-slate-400 border-slate-500/30";
   };
 
   const filteredSubmissions = submissions.filter((sub) => {
@@ -452,7 +488,7 @@ const EventEdit = () => {
               />
             </div>
             <div className="glass-card p-6 sm:p-8">
-              <RoundManager eventId={id} isOrganizer />
+              <RoundManager eventId={id} isOrganizer={canManageEvent(user, { organizer })} />
             </div>
           </div>
         ) : activeTab === "settings" ? (
@@ -721,7 +757,7 @@ const EventEdit = () => {
                         name="minTeamSize"
                         value={formData.minTeamSize}
                         onChange={handleChange}
-                        min="2"
+                        min="1"
                         className="w-full rounded-lg bg-slate-900 border border-white/10 px-3 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-primary"
                         disabled={isSubmitting}
                       />
@@ -733,7 +769,8 @@ const EventEdit = () => {
                         name="maxTeamSize"
                         value={formData.maxTeamSize}
                         onChange={handleChange}
-                        min="2"
+                        min="1"
+                        max="8"
                         className="w-full rounded-lg bg-slate-900 border border-white/10 px-3 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-primary"
                         disabled={isSubmitting}
                       />
@@ -930,15 +967,23 @@ const EventEdit = () => {
             </div>
 
             {/* Filter Bar */}
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-slate-900/50 border border-white/10 rounded-2xl px-5 py-3.5">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-start sm:items-center justify-between gap-4 bg-slate-900/50 border border-white/10 rounded-2xl px-5 py-3.5">
+              <div className="flex w-full flex-col sm:flex-row gap-4 empty:hidden">
+                <SubmissionFilterSelect id="track-filter" label="Track" allLabel="All tracks"
+                  options={tracks} value={trackFilter} onChange={setTrackFilter} />
+                <SubmissionFilterSelect id="round-filter" label="Round" allLabel="All rounds"
+                  options={rounds} value={roundFilter} onChange={setRoundFilter} />
+              </div>
               <div className="flex items-center gap-2 text-sm text-slate-400">
                 <Filter className="h-4 w-4" />
                 <span>Filter loaded submissions:</span>
               </div>
               <div className="flex flex-wrap gap-2">
-                {["all", "submitted", "under_review", "shortlisted", "rejected", "winner"].map((status) => (
+                {submissionFilters.map((status) => (
                   <button
                     key={status}
+                    type="button"
+                    aria-pressed={submissionFilter === status}
                     onClick={() => setSubmissionFilter(status)}
                     className={`px-3 py-1 rounded-xl text-xs font-semibold capitalize transition-all duration-200 ${
                       submissionFilter === status
@@ -966,9 +1011,11 @@ const EventEdit = () => {
                 <FileText className="h-12 w-12 text-slate-500 mx-auto mb-4" />
                 <h3 className="text-lg font-bold">No Submissions</h3>
                 <p className="text-slate-500 text-sm mt-2 max-w-sm mx-auto">
-                  {submissionFilter === "all"
-                    ? "No teams have uploaded deliverables for this event workspace yet."
-                    : `No loaded projects currently match the '${submissionFilter.replace("_", " ")}' status filter.`}
+                  {submissionFilter !== "all"
+                    ? `No loaded projects currently match the '${submissionFilter.replace("_", " ")}' status filter.`
+                    : trackFilter || roundFilter
+                      ? "No submissions match the selected filters."
+                      : "No teams have uploaded deliverables for this event workspace yet."}
                 </p>
               </div>
             ) : (
@@ -984,9 +1031,7 @@ const EventEdit = () => {
                         
                         {/* Badge header */}
                         <div className="flex items-center gap-3 flex-wrap">
-                          <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded border ${statusBadgeColor(sub.status)}`}>
-                            {sub.status.replace("_", " ")}
-                          </span>
+                          <StatusBadge status={sub.status} />
                           {sub.track?.name ? (
                             <span className="text-[10px] font-bold uppercase tracking-wider bg-white/5 border border-white/10 px-2 py-0.5 rounded text-slate-400">
                               Track: {sub.track.name}
@@ -994,6 +1039,15 @@ const EventEdit = () => {
                           ) : (
                             <span className="text-[10px] font-bold uppercase tracking-wider bg-white/5 border border-white/10 px-2 py-0.5 rounded text-slate-500">
                               General Track
+                            </span>
+                          )}
+                          {sub.round?.name ? (
+                            <span className="text-[10px] font-bold uppercase tracking-wider bg-white/5 border border-white/10 px-2 py-0.5 rounded text-slate-400">
+                              Round: {sub.round.name}
+                            </span>
+                          ) : rounds.length > 0 && (
+                            <span className="text-[10px] font-bold uppercase tracking-wider bg-white/5 border border-white/10 px-2 py-0.5 rounded text-slate-500">
+                              No Round
                             </span>
                           )}
                           <span className="text-[11px] text-slate-500">
@@ -1126,6 +1180,9 @@ const EventEdit = () => {
                             onChange={(e) => handleGradeSubmission(sub._id, e.target.value)}
                             className="w-full bg-slate-950 border border-white/10 hover:border-white/20 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary transition-all cursor-pointer"
                           >
+                            {screeningStates.includes(sub.status) && (
+                              <option value={sub.status} disabled>{sub.status.replace("_", " ")}</option>
+                            )}
                             <option value="submitted">Submitted</option>
                             <option value="under_review">Under Review</option>
                             <option value="shortlisted">Shortlisted</option>
@@ -1165,4 +1222,10 @@ const EventEdit = () => {
   );
 };
 
-export default EventEdit;
+// Keyed by event, so filters and loaded rows never carry over to another one.
+const EventEditPage = () => {
+  const { id } = useParams();
+  return <EventEdit key={id} />;
+};
+
+export default EventEditPage;
