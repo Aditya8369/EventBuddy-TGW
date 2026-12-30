@@ -11,6 +11,7 @@ import {
 import EvaluationRubricEditor from "../components/features/EvaluationRubricEditor";
 import StatusBadge from "../components/ui/StatusBadge";
 import RoundManager from "../components/features/RoundManager";
+import ResourceScheduler from "../components/features/ResourceScheduler";
 import { canManageEvent } from "../utils/eventPermissions";
 import { formatEventDateInputs, resolveEventDateInputs } from "../utils/eventDateInputs";
 
@@ -30,7 +31,7 @@ const EventEdit = () => {
   const { user } = useContext(AuthContext);
 
   // Tab State
-  const [activeTab, setActiveTab] = useState("settings"); // "settings" | "submissions"
+  const [activeTab, setActiveTab] = useState("settings"); // "settings" | "rubric" | "scheduling" | "submissions"
 
   // Loading States
   const [isLoading, setIsLoading] = useState(true);
@@ -443,7 +444,7 @@ const EventEdit = () => {
           </div>
 
           {/* Tab Selection */}
-          <div className="flex bg-slate-900/50 border border-white/10 rounded-2xl p-1 shrink-0">
+          <div className="flex flex-wrap bg-slate-900/50 border border-white/10 rounded-2xl p-1 shrink-0">
             <button
               onClick={() => setActiveTab("settings")}
               className={`px-4 py-2 rounded-xl text-xs font-semibold tracking-wider uppercase transition-all duration-200 ${
@@ -465,6 +466,16 @@ const EventEdit = () => {
               AI Rubric &amp; Rounds
             </button>
             <button
+              onClick={() => setActiveTab("scheduling")}
+              className={`px-4 py-2 rounded-xl text-xs font-semibold tracking-wider uppercase transition-all duration-200 ${
+                activeTab === "scheduling"
+                  ? "bg-primary text-white shadow-lg shadow-primary/20"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              Scheduling
+            </button>
+            <button
               onClick={() => setActiveTab("submissions")}
               className={`px-4 py-2 rounded-xl text-xs font-semibold tracking-wider uppercase transition-all duration-200 ${
                 activeTab === "submissions"
@@ -478,7 +489,14 @@ const EventEdit = () => {
         </div>
 
         {/* Tab content view switching */}
-        {activeTab === "rubric" ? (
+        {activeTab === "scheduling" ? (
+          // ================= SCHEDULING TAB =================
+          <ResourceScheduler
+            eventId={id}
+            event={savedEvent.current}
+            canManage={canManageEvent(user, { organizer })}
+          />
+        ) : activeTab === "rubric" ? (
           // ================= AI RUBRIC & ROUNDS TAB =================
           <div className="space-y-8">
             <div className="glass-card p-6 sm:p-8">
