@@ -2,9 +2,8 @@ const express = require("express");
 const router = express.Router();
 const TeamRequest = require("../models/TeamRequest");
 const Event = require("../models/Event");
-const Registration = require("../models/Registration");
 const User = require("../models/User");
-const { hasMatchingEligibility, filterEligibleSeekers } = require("../utils/matchingEligibility");
+const { hasMatchingEligibility, eligibleParticipantIds, filterEligibleSeekers } = require("../utils/matchingEligibility");
 const { protect, authorize } = require("../middlewares/auth");
 const { AppError } = require("../utils/errorHandler");
 const openRouterClient = require("../utils/openRouterClient");
@@ -97,10 +96,11 @@ router.get(
       const MAX_LIMIT = 50;
       const parsePositiveInteger = (value, fallback, name) => {
         if (value === undefined) return fallback;
-        if (!/^\d+$/.test(String(value)) || Number(value) < 1) {
-          throw new AppError(`${name} must be a positive integer.`, 400);
+        const parsed = Number(value);
+        if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(parsed) || parsed < 1) {
+          throw new AppError(`${name} must be a positive safe integer.`, 400);
         }
-        return Number(value);
+        return parsed;
       };
       const page = parsePositiveInteger(req.query.page, 1, "page");
       const requestedLimit = parsePositiveInteger(req.query.limit, 20, "limit");
@@ -123,36 +123,31 @@ router.get(
         throw new AppError("experience must be beginner, intermediate, advanced, or expert.", 400);
       }
 
-      // Build the eligible participant set from registered participants and accepted team members.
-      // This lets MongoDB page/filter eligible seekers directly instead of loading every seeker.
-      const registrations = await Registration.find({
-        event: req.params.eventId,
-        status: "registered",
-      }).select("participant teamMembers.user teamMembers.email teamMembers.status").lean();
-      const eligibleIds = new Set();
-      const legacyEmails = new Set();
-      for (const registration of registrations) {
-        if (registration.participant) eligibleIds.add(String(registration.participant._id || registration.participant));
-        for (const member of registration.teamMembers || []) {
-          if (member.status !== "accepted") continue;
-          if (member.user) eligibleIds.add(String(member.user._id || member.user));
-          else if (member.email) legacyEmails.add(String(member.email).trim().toLowerCase());
-        }
-      }
-      if (legacyEmails.size) {
-        const legacyUsers = await User.find({ email: { $in: [...legacyEmails] } }).select("_id").lean();
-        for (const user of legacyUsers) eligibleIds.add(String(user._id));
-      }
-
       const seekerFilter = {
         event: req.params.eventId,
         status: "seeking",
-        participant: { $in: [...eligibleIds] },
       };
       if (skill) seekerFilter.skills = { $regex: `^${escapeRegex(skill)}$`, $options: "i" };
       if (lookingFor) seekerFilter.lookingFor = { $regex: `^${escapeRegex(lookingFor)}$`, $options: "i" };
       if (experience) seekerFilter.experience = experience;
       if (preferredTrack) seekerFilter.preferredTrack = { $regex: escapeRegex(preferredTrack), $options: "i" };
+
+      // Check eligibility only for people who are actually seeking teammates
+      // (and match the filters), instead of loading every registration for
+      // the event. The registration query is scoped to these seeker ids and
+      // their emails, covering main registrants, accepted linked team
+      // members, and accepted legacy (email-only) team members.
+      const seekerIds = await TeamRequest.distinct("participant", seekerFilter);
+      const seekerUsers = seekerIds.length
+        ? await User.find({ _id: { $in: seekerIds } }).select("_id email").lean()
+        : [];
+      const eligibleIds = await eligibleParticipantIds(req.params.eventId, seekerUsers);
+      seekerFilter.participant = { $in: [...eligibleIds] };
+
+      const skip = (page - 1) * limit;
+      if (!Number.isSafeInteger(skip)) {
+        throw new AppError("page is too large.", 400);
+      }
 
       const total = eligibleIds.size
         ? await TeamRequest.countDocuments(seekerFilter)
@@ -160,7 +155,7 @@ router.get(
       const seekers = total ? await TeamRequest.find(seekerFilter)
         .populate("participant", "name email avatar")
         .sort({ createdAt: -1, _id: -1 })
-        .skip((page - 1) * limit)
+        .skip(skip)
         .limit(limit) : [];
 
       res.status(200).json({

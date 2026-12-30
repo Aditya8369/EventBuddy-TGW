@@ -72,6 +72,7 @@ describe("Team matching integration tests", () => {
   };
 
   let registrations;
+  let registrationFindFilters = [];
 
   const originals = {
     userFindById: User.findById,
@@ -81,6 +82,7 @@ describe("Team matching integration tests", () => {
     userFind: User.find,
     teamRequestFindOne: TeamRequest.findOne,
     teamRequestFind: TeamRequest.find,
+    teamRequestDistinct: TeamRequest.distinct,
     teamRequestFindById: TeamRequest.findById,
     teamRequestFindOneAndUpdate: TeamRequest.findOneAndUpdate,
     aiCreate: openRouterClient.chat.completions.create,
@@ -131,10 +133,15 @@ describe("Team matching integration tests", () => {
       makeQuery(idOf(id) === event._id ? event : null);
     Registration.findOne = (filter) =>
       makeQuery(registrations.find((reg) => registrationMatches(reg, filter)) || null);
-    Registration.find = (filter) =>
-      makeQuery(registrations.filter((reg) => registrationMatches(reg, filter)));
+    Registration.find = (filter) => {
+      registrationFindFilters.push(filter);
+      return makeQuery(registrations.filter((reg) => registrationMatches(reg, filter)));
+    };
     User.find = (filter) => makeQuery(
-      Object.values(users).filter((user) => filter.email?.$in?.includes(user.email))
+      Object.values(users).filter((user) =>
+        filter.email?.$in?.includes(user.email) ||
+        filter._id?.$in?.some((id) => idOf(id) === user._id)
+      )
     );
 
     TeamRequest.findOne = (filter) => {
@@ -168,6 +175,10 @@ describe("Team matching integration tests", () => {
       return makeQuery(rows);
     };
     TeamRequest.countDocuments = async (filter) => TeamRequest.find(filter).then((rows) => rows.length);
+    TeamRequest.distinct = async (field, filter) => {
+      const rows = await TeamRequest.find(filter);
+      return [...new Set(rows.map((row) => idOf(row[field])))];
+    };
 
     TeamRequest.findById = (id) =>
       makeQuery(teamRequests.find((request) => request._id === idOf(id)) || null);
@@ -237,6 +248,7 @@ describe("Team matching integration tests", () => {
     teamRequests = [];
     nextRequestId = 1;
     aiCalls = 0;
+    registrationFindFilters = [];
     registrations = ["user-one", "user-two"].map((participant) => ({
       participant, status: "registered", teamMembers: [],
     }));
@@ -250,6 +262,7 @@ describe("Team matching integration tests", () => {
     User.find = originals.userFind;
     TeamRequest.findOne = originals.teamRequestFindOne;
     TeamRequest.find = originals.teamRequestFind;
+    TeamRequest.distinct = originals.teamRequestDistinct;
     TeamRequest.findById = originals.teamRequestFindById;
     TeamRequest.findOneAndUpdate = originals.teamRequestFindOneAndUpdate;
     openRouterClient.chat.completions.create = originals.aiCreate;
@@ -496,6 +509,19 @@ describe("Team matching integration tests", () => {
     const capped = await cappedResponse.json();
     assert.equal(capped.pagination.limit, 50);
     assert.equal(capped.count, 5);
+
+    // Eligibility must be checked only for seekers, not by loading every
+    // registration for the event: each registration query is scoped with
+    // an $or over the seeker ids/emails.
+    assert.ok(registrationFindFilters.length > 0);
+    for (const filter of registrationFindFilters) {
+      assert.ok(Array.isArray(filter.$or), "registration lookup must be scoped to seekers");
+      const scopedIds = filter.$or.flatMap((clause) =>
+        clause.participant?.$in || clause.teamMembers?.$elemMatch?.user?.$in || []
+      );
+      assert.ok(scopedIds.length > 0);
+      assert.ok(scopedIds.every((id) => ["user-one", "user-two", "user-outsider"].includes(idOf(id))));
+    }
   });
 
   test("rejects unsupported experience filters and invalid page values", async () => {
@@ -510,6 +536,14 @@ describe("Team matching integration tests", () => {
       { headers: headersFor("user-one") }
     );
     assert.equal(invalidPage.status, 400);
+
+    for (const hugePage of ["9007199254740993", "99999999999999999999999999"]) {
+      const response = await fetch(
+        `${baseUrl}/api/matching/event/event-1/seekers?page=${hugePage}`,
+        { headers: headersFor("user-one") }
+      );
+      assert.equal(response.status, 400, `page=${hugePage} must be rejected`);
+    }
   });
 
   test("accepts linked and legacy team membership only after the specific invitation is accepted", async () => {
