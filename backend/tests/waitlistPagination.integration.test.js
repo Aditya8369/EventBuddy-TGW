@@ -248,7 +248,7 @@ describe("Event waitlist pagination against MongoDB (#309)", {
     }
     // The endpoint still reads pending offers for organizer visibility, but it
     // must not execute the paginated FIFO waitlist query for an out-of-range page.
-    const waitlistQueries = find.mock.calls.filter(([filter]) => filter?.status === "waitlisted");
+    const waitlistQueries = find.mock.calls.filter((call) => call.arguments[0]?.status === "waitlisted");
     assert.equal(waitlistQueries.length, 0);
   });
 
