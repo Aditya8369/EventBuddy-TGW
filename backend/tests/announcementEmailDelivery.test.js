@@ -39,6 +39,16 @@ const waitFor = async (predicate, { timeoutMs = 2000, intervalMs = 5 } = {}) => 
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+const assertSafePath = (parts) => {
+  for (const part of parts) {
+    if (FORBIDDEN_KEYS.has(part)) {
+      throw new Error(`Forbidden path segment: ${part}`);
+    }
+  }
+};
+
 const findRouteHandler = (method, path) => {
   const layer = announcementsRouter.stack.find(
     ({ route }) =>
@@ -438,6 +448,7 @@ describe("Announcement email delivery route integration", () => {
     const applyDotSet = (target, setObj) => {
       for (const [path, value] of Object.entries(setObj || {})) {
         const parts = path.split(".");
+        assertSafePath(parts);
         let cursor = target;
         for (let i = 0; i < parts.length - 1; i += 1) {
           if (!cursor[parts[i]] || typeof cursor[parts[i]] !== "object") {
@@ -724,6 +735,7 @@ describe("AnnouncementEmailWorker durable recovery", () => {
 
   function setNested(obj, path, value) {
     const parts = path.split(".");
+    assertSafePath(parts);
     let target = obj;
     for (let i = 0; i < parts.length - 1; i += 1) {
       if (!target[parts[i]] || typeof target[parts[i]] !== "object") {
