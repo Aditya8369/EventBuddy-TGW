@@ -144,7 +144,9 @@ describe("FIFO waitlist promotion planning", () => {
 async function withModelStubs(eventState, waitlist, callback) {
   const Event = require("../models/Event");
   const Registration = require("../models/Registration");
+  const WaitlistNotificationOutbox = require("../models/WaitlistNotificationOutbox");
   const original = {
+    outboxUpdateOne: WaitlistNotificationOutbox.updateOne,
     findById: Event.findById,
     updateOne: Event.updateOne,
     eventFindOneAndUpdate: Event.findOneAndUpdate,
@@ -224,6 +226,8 @@ async function withModelStubs(eventState, waitlist, callback) {
     return query;
   };
 
+  WaitlistNotificationOutbox.updateOne = async () => ({ acknowledged: true, upsertedCount: 1 });
+
   Registration.findOneAndUpdate = async (filter, update) => {
     const registration = waitlist.find(
       (entry) =>
@@ -243,6 +247,7 @@ async function withModelStubs(eventState, waitlist, callback) {
     Event.findOneAndUpdate = original.eventFindOneAndUpdate;
     Registration.find = original.find;
     Registration.findOneAndUpdate = original.registrationFindOneAndUpdate;
+    WaitlistNotificationOutbox.updateOne = original.outboxUpdateOne;
   }
 }
 
