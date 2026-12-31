@@ -58,7 +58,8 @@ describe("waitlist promotion lifecycle against MongoDB replica set", {
     const confirmed = await confirmPromotion(event._id, participant, "valid-token");
     assert.equal(String(confirmed._id), String(offer._id));
     assert.equal(confirmed.status, "registered");
-    assert.equal(confirmed.promotionToken, null);
+    const confirmedRecord = await Registration.findById(offer._id).select("+promotionToken");
+    assert.equal(confirmedRecord.promotionToken, null);
     assert.equal(await confirmPromotion(event._id, participant, "valid-token"), null);
     assert.equal(await confirmPromotion(event._id, participant, "wrong-token"), null);
   });
