@@ -85,12 +85,6 @@ async function notifyRegistrationStatus(registration, eventTitle, promoted = fal
   }
 }
 
-async function notifyPromotedRegistrations(registrations, eventTitle) {
-  for (const registration of registrations) {
-    await notifyRegistrationStatus(registration, eventTitle, true);
-  }
-}
-
 // @route   POST /api/registrations/event/:eventId
 // @desc    Register for an event (Solo or Team format)
 router.post(
@@ -216,10 +210,6 @@ router.post(
 
           return { registration, status: registration.status, promoted };
         });
-
-        if (outcome.promoted.length > 0) {
-          await notifyPromotedRegistrations(outcome.promoted, event.title);
-        }
 
         if (outcome.status === "waitlisted") {
           await notifyRegistrationStatus(outcome.registration, event.title);
@@ -581,10 +571,6 @@ router.get("/invitation/:regId/respond", async (req, res, next) => {
       }
 
       const finalRegistration = outcome.registration;
-      if (outcome.promoted.length > 0) {
-        await notifyPromotedRegistrations(outcome.promoted, event.title);
-      }
-
       if (outcome.allAccepted && finalRegistration.status === "registered") {
         const currentTeamWasPromoted = outcome.promoted.some(
           (entry) => entry._id.toString() === finalRegistration._id.toString()
@@ -832,14 +818,6 @@ router.delete(
 
         return { registration, promoted };
       });
-
-      if (outcome.promoted.length > 0) {
-        const cancelledEvent = await Event.findById(req.params.eventId).select("title");
-        await notifyPromotedRegistrations(
-          outcome.promoted,
-          cancelledEvent?.title || "the event"
-        );
-      }
 
       // Revoke real-time socket authorization for all affected account-linked members
       try {
