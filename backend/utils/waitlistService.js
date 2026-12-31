@@ -3,6 +3,7 @@ const OFFER_MS = 24 * 60 * 60 * 1000;
 const mongoose = require("mongoose");
 const Event = require("../models/Event");
 const Registration = require("../models/Registration");
+const WaitlistNotificationOutbox = require("../models/WaitlistNotificationOutbox");
 
 /**
  * A solo registration consumes one seat. A fully accepted team consumes one
@@ -414,6 +415,24 @@ async function promoteWaitlistedInSession(eventId, session) {
       continue;
     }
 
+    // Persist the notification intent in the same transaction as the offer.
+    // A worker can safely retry delivery after a crash or transient provider error.
+    await WaitlistNotificationOutbox.updateOne(
+      { registration: updatedRegistration._id, type: "promotion" },
+      {
+        $setOnInsert: {
+          registration: updatedRegistration._id,
+          event: eventId,
+          participant: updatedRegistration.participant,
+          type: "promotion",
+          status: "pending",
+          attempts: 0,
+          nextAttemptAt: now,
+        },
+      },
+      { upsert: true, session }
+    );
+
     occupiedSeats += seats;
     promoted.push(updatedRegistration);
   }
@@ -466,6 +485,21 @@ async function expirePromotion(eventId, registrationId, now = new Date()) {
     );
     if (!expired) return null;
     await releaseSeatsInSession(eventId, getRegistrationSeatCount(expired), session);
+    await WaitlistNotificationOutbox.updateOne(
+      { registration: expired._id, type: "expired" },
+      {
+        $setOnInsert: {
+          registration: expired._id,
+          event: eventId,
+          participant: expired.participant,
+          type: "expired",
+          status: "pending",
+          attempts: 0,
+          nextAttemptAt: now,
+        },
+      },
+      { upsert: true, session }
+    );
     const promoted = await promoteWaitlistedInSession(eventId, session);
     return { expired, promoted };
   });
