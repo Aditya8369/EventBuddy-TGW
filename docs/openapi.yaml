@@ -8099,6 +8099,189 @@
         ]
       }
     },
+    "/forms/{formId}/analytics": {
+      "get": {
+        "summary": "Aggregate form response analytics",
+        "description": "Owning organizer or admin only. Includes closed/archived forms; returns only configured question/choice labels and counts, not respondent-level values. All response records are counted, independently of pagination.",
+        "tags": [
+          "{formId}"
+        ],
+        "responses": {
+          "200": {
+            "description": "Aggregate response counts.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "private, no-store"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "success",
+                    "totalResponses",
+                    "fields"
+                  ],
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "totalResponses": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "fields": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "label",
+                          "type",
+                          "answeredCount",
+                          "unansweredCount",
+                          "unmappedCount"
+                        ],
+                        "properties": {
+                          "label": {
+                            "type": "string"
+                          },
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "text",
+                              "email",
+                              "textarea",
+                              "dropdown",
+                              "radio",
+                              "checkbox"
+                            ]
+                          },
+                          "answeredCount": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Nonblank string or at least one recognized selection."
+                          },
+                          "unansweredCount": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Missing, null or blank value; empty checkbox selection."
+                          },
+                          "unmappedCount": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Malformed answer or no recognized choice."
+                          },
+                          "options": {
+                            "type": "array",
+                            "description": "Choice fields only; configured options and counts including zero. Each option counts at most once per response.",
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "option",
+                                "count"
+                              ],
+                              "properties": {
+                                "option": {
+                                  "type": "string"
+                                },
+                                "count": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid form ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication is missing or invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not authorized to view this form.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Form or event not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Form changed during aggregation; refresh and try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "formId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "MongoDB form ID."
+          }
+        ]
+      }
+    },
     "/forms/{formId}/export": {
       "get": {
         "summary": "Export form responses",
