@@ -14,6 +14,7 @@ async function notifyOffer(registration, expired = false) {
         expiresAt: registration.promotionExpiresAt }
     );
   } catch (error) {
+    // Socket delivery is an optimization; email is the durable participant channel.
     console.error("Waitlist socket notification failed:", error.message);
   }
   if (!user?.email) return;
@@ -27,7 +28,8 @@ async function notifyOffer(registration, expired = false) {
       await emailService.sendWaitlistPromotionEmail(user.email, user.name, title, registration.teamName || "");
     }
   } catch (error) {
-    console.error("Waitlist email notification failed:", error.message);
+    // Let the outbox worker schedule a durable retry instead of swallowing failures.
+    throw error;
   }
 }
 module.exports = { notifyOffer };
