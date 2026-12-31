@@ -921,8 +921,12 @@ router.get(
       res.status(200).json({
         success: true,
         count: totalCount, // the whole queue, as before pagination
-        pendingOffers: await Registration.find({ event: event._id, status: "offered" })
-          .populate("participant", "name email").sort({ promotionExpiresAt: 1 }),
+pendingOffers: await Registration.find({
+  event: event._id,
+  status: "offered",
+})
+  .populate("participant", "name email")
+  .sort({ promotionExpiresAt: 1 }),
         waitlist: waitlist.map((registration, index) => ({
           ...registration.toObject(),
           queuePosition: skip + index + 1,

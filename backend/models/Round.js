@@ -1,4 +1,7 @@
 const mongoose = require("mongoose");
+const {
+  validateAndNormalizeRoundRubrics,
+} = require("../utils/roundRubricValidation");
 
 const roundSchema = new mongoose.Schema(
   {
@@ -26,6 +29,14 @@ const roundSchema = new mongoose.Schema(
     order: {
       type: Number,
       default: 1,
+      validate: {
+        // Unchanged values are skipped so older rounds can still be saved.
+        validator(value) {
+          if (!this.isNew && !this.isModified?.("order")) return true;
+          return Number.isSafeInteger(value) && value > 0;
+        },
+        message: "Round order must be a positive integer.",
+      },
     },
     startDate: {
       type: Date,
@@ -69,9 +80,18 @@ const roundSchema = new mongoose.Schema(
     },
     rubrics: [
       {
-        name: { type: String, required: true },
-        weight: { type: Number, required: true, default: 25 },
-        description: { type: String, default: "" },
+        name: {
+          type: String,
+          trim: true,
+        },
+        weight: {
+          type: Number,
+        },
+        description: {
+          type: String,
+          default: "",
+          trim: true,
+        },
       },
     ],
     submissionRequirements: {
@@ -83,6 +103,12 @@ const roundSchema = new mongoose.Schema(
     autoAdvanceThreshold: {
       type: Number,
       default: 75,
+      min: [0, "autoAdvanceThreshold must be at least 0"],
+      max: [100, "autoAdvanceThreshold must be at most 100"],
+      validate: {
+        validator: (value) => value === undefined || Number.isFinite(value),
+        message: "autoAdvanceThreshold must be a finite number between 0 and 100",
+      },
     },
     scoringMode: {
       type: String,
@@ -116,6 +142,30 @@ roundSchema.pre("validate", function () {
       "submissionDeadline",
       "Submission deadline must be at or before the round end date."
     );
+  }
+
+  // Only enforce rubric rules on new documents or when rubrics change so legacy
+  // rounds can update unrelated fields (e.g. status, endDate) cleanly.
+  if (this.isNew || this.isModified("rubrics")) {
+    const rubricValidation = validateAndNormalizeRoundRubrics(
+      this.rubrics === undefined ? [] : this.rubrics
+    );
+    if (!rubricValidation.valid) {
+      for (const err of rubricValidation.errors) {
+        this.invalidate(err.field, err.message);
+      }
+    } else if (
+      Array.isArray(this.rubrics) &&
+      Array.isArray(rubricValidation.value)
+    ) {
+      rubricValidation.value.forEach((criterion, index) => {
+        if (this.rubrics[index]) {
+          this.rubrics[index].name = criterion.name;
+          this.rubrics[index].description = criterion.description;
+          this.rubrics[index].weight = criterion.weight;
+        }
+      });
+    }
   }
 });
 
