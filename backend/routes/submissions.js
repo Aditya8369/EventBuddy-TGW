@@ -627,9 +627,7 @@ router.post(
 
       const eligibleMatchedIds = [
         ...new Set(
-          (shortlistResult.shortlistedIds || [])
-            .map((id) => id.toString())
-            .filter((id) => eligibleIdSet.has(id))
+          shortlistResult.shortlistedIds.filter((id) => eligibleIdSet.has(id))
         ),
       ];
 

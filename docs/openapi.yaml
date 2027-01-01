@@ -5978,7 +5978,7 @@
     "/submissions/event/{eventId}/ai-shortlist": {
       "post": {
         "summary": "Generate an AI shortlist",
-        "description": " Required role: organizer or admin.",
+        "description": "Required role: organizer or admin. Invalid AI provider responses return 502 without changing submission statuses.",
         "tags": [
           "event"
         ],
@@ -6035,6 +6035,16 @@
           },
           "500": {
             "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Invalid or unusable AI shortlist response. No submission statuses are updated.",
             "content": {
               "application/json": {
                 "schema": {
