@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const Event = require("../models/Event");
 const Organization = require("../models/Organization");
 const EventMembership = require("../models/EventMembership");
@@ -25,14 +26,22 @@ async function resolveEventTenantContext(user, eventId) {
     return { allowed: false, status: 401, reason: "Verified authentication required." };
   }
 
-  const rawId = typeof eventId === "string" ? eventId.trim() : eventId;
-  if (!rawId) {
+  let safeEventId = null;
+  if (typeof eventId === "string") {
+    safeEventId = eventId.trim();
+  } else if (eventId instanceof mongoose.Types.ObjectId) {
+    safeEventId = eventId.toString();
+  } else if (eventId && typeof eventId === "object" && typeof eventId._id === "string") {
+    safeEventId = eventId._id.trim();
+  }
+
+  if (!safeEventId) {
     return { allowed: false, status: 400, reason: "Event ID is required." };
   }
 
   let event;
   try {
-    event = await Event.findById(rawId).select(
+    event = await Event.findById(safeEventId).select(
       "_id organizer organization judges status visibility"
     );
   } catch (err) {
@@ -201,13 +210,18 @@ async function resolveEventTenantContext(user, eventId) {
  * Extracts eventId from standard route params, query, or body.
  */
 function extractEventIdFromRequest(req) {
-  return (
-    req.params?.eventId ||
-    req.params?.id ||
-    req.body?.eventId ||
-    req.query?.eventId ||
-    null
-  );
+  const candidates = [
+    req.params?.eventId,
+    req.params?.id,
+    req.body?.eventId,
+    req.query?.eventId,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return null;
 }
 
 /**

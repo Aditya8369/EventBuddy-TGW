@@ -45,10 +45,14 @@ router.post(
         typeof req.body?.slug === "string" && req.body.slug.trim()
           ? req.body.slug.trim()
           : name;
-      const slug = rawSlug
+      const collapsedSlug = rawSlug
         .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "");
+        .replace(/[^a-z0-9]+/g, "-");
+      let start = 0;
+      let end = collapsedSlug.length;
+      while (start < end && collapsedSlug[start] === "-") start += 1;
+      while (end > start && collapsedSlug[end - 1] === "-") end -= 1;
+      const slug = collapsedSlug.slice(start, end);
 
       if (!slug) {
         return next(new AppError("Valid organization slug is required.", 400));

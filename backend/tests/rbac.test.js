@@ -5,7 +5,6 @@ const {
   PERMISSIONS,
   VALID_ROLES,
   normalizeRole,
-  getRolePermissions,
   hasPermission,
   isSuperAdminRole,
 } = require("../utils/rbac");
