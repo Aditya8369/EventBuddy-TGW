@@ -45,6 +45,26 @@
     }
   ],
   "components": {
+    "parameters": {
+      "SubmissionRoundFilter": {
+        "name": "roundId",
+        "in": "query",
+        "required": false,
+        "description": "Scope submissions to this round. Omit or leave empty for all rounds. An invalid ID or a round outside the event returns 400.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "SubmissionTrackFilter": {
+        "name": "trackId",
+        "in": "query",
+        "required": false,
+        "description": "Scope submissions to this track. Omit or leave empty for all tracks. An invalid ID or a track outside the event returns 400.",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
     "securitySchemes": {
       "BearerAuth": {
         "type": "http",
@@ -5478,22 +5498,10 @@
             "description": "MongoDB event ID."
           },
           {
-            "name": "roundId",
-            "in": "query",
-            "required": false,
-            "description": "Only list submissions of this round. A round that does not belong to the event returns 400.",
-            "schema": {
-              "type": "string"
-            }
+            "$ref": "#/components/parameters/SubmissionRoundFilter"
           },
           {
-            "name": "trackId",
-            "in": "query",
-            "required": false,
-            "description": "Only list submissions of this track. A track that does not belong to the event returns 400.",
-            "schema": {
-              "type": "string"
-            }
+            "$ref": "#/components/parameters/SubmissionTrackFilter"
           }
         ]
       }
@@ -6481,6 +6489,12 @@
               "type": "string"
             },
             "description": "MongoDB event ID."
+          },
+          {
+            "$ref": "#/components/parameters/SubmissionRoundFilter"
+          },
+          {
+            "$ref": "#/components/parameters/SubmissionTrackFilter"
           }
         ]
       }
@@ -6569,13 +6583,19 @@
               "type": "string"
             },
             "description": "MongoDB event ID."
+          },
+          {
+            "$ref": "#/components/parameters/SubmissionRoundFilter"
+          },
+          {
+            "$ref": "#/components/parameters/SubmissionTrackFilter"
           }
         ]
       }
     },
     "/submissions/event/{eventId}/export/pdf": {
       "get": {
-        "summary": "Export event submissions as PDF",
+        "summary": "Export shortlisted event submissions as PDF",
         "description": " Required role: organizer or admin.",
         "tags": [
           "event"
@@ -6657,6 +6677,12 @@
               "type": "string"
             },
             "description": "MongoDB event ID."
+          },
+          {
+            "$ref": "#/components/parameters/SubmissionRoundFilter"
+          },
+          {
+            "$ref": "#/components/parameters/SubmissionTrackFilter"
           }
         ]
       }
